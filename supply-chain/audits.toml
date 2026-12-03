@@ -25,6 +25,12 @@ criteria = "safe-to-deploy"
 delta = "1.1.13 -> 1.2.0"
 notes = "Reviewed the checksum-verified crates.io package delta. The generated Drop coherence guard applies to unsized types, with a compile-fail test. PinnedDrop parsing and AST construction are adapted to the already resolved syn 3.0.9. The toolchain requirement remains 1.71, and the updated proc-macro2 and quote minimums are already satisfied."
 
+[[audits.pin-project-lite]]
+who = "Codex (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "0.2.17 -> 0.2.19"
+notes = "Reviewed the checksum-verified crates.io package delta. The Drop coherence check now covers unsized types. The pinned destructor macro checks the receiver type and conditionally compiled Drop implementations, and rejects project_replace with PinnedDrop. The generated destructor still pins its receiver once and passes it to the private drop function. Runtime dependencies and the Rust requirement are unchanged."
+
 [[audits.rand]]
 who = "Codex (AI-assisted review)"
 criteria = "safe-to-deploy"
