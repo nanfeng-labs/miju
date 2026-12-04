@@ -635,6 +635,49 @@ async fn a_panic_after_the_backend_took_the_task_is_unconfirmed() {
     );
 }
 
+#[tokio::test]
+async fn a_send_that_panicked_does_not_block_other_publishers() {
+    let sink = TurnSink::new(Mode::PanicFlush);
+    let broadcast = BroadcastFlow::<u32>::new("orders")
+        .subscriber("files")
+        .build_with(|_| sink.clone())
+        .unwrap();
+    let mut first = broadcast.publisher();
+    let receipt = first.publish(1).await.unwrap();
+    assert_eq!(kinds(&receipt), [FailureKind::Unconfirmed]);
+
+    // The handle that panicked held the turn; it must not keep it.
+    let mut second = broadcast.publisher();
+    tokio::time::timeout(Duration::from_secs(5), second.publish(2))
+        .await
+        .expect("the second publisher waited for the turn")
+        .unwrap();
+    assert_eq!(sink.inner.sent.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_cancelled_publish_does_not_block_other_publishers() {
+    let sink = TurnSink::new(Mode::Accept);
+    let broadcast = BroadcastFlow::<u32>::new("orders")
+        .subscriber("files")
+        .build_with(|_| sink.clone())
+        .unwrap();
+    let mut first = broadcast.publisher();
+    sink.stall_flush.store(true, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_millis(50), first.publish(1))
+        .await
+        .expect_err("the flush is stalled");
+    sink.stall_flush.store(false, Ordering::SeqCst);
+
+    let mut second = broadcast.publisher();
+    let receipt = tokio::time::timeout(Duration::from_secs(5), second.publish(2))
+        .await
+        .expect("the second publisher waited for the turn")
+        .unwrap();
+    assert_eq!(receipt.deliveries.len(), 1);
+    assert_eq!(first.publish(3).await.unwrap().deliveries.len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_durable_file_backend_delivers_to_every_subscriber() {
     let orders = BroadcastFlow::<u32>::new("orders")
@@ -807,6 +850,114 @@ impl<A> WireFormatBackend for RecordingSink<A> {
 }
 
 impl<A> BackendConfig for RecordingSink<A> {
+    type Args = A;
+    type Id = RandomId;
+    type Kind = miju_core::backend::finalize::Durable;
+    type Config = ();
+    type Layer = tower::layer::util::Identity;
+
+    fn config(&self) -> &Self::Config {
+        &()
+    }
+
+    fn middleware(&mut self, _: &mut WorkerContext) -> Self::Layer {
+        tower::layer::util::Identity::new()
+    }
+}
+
+/// A [`RecordingSink`] whose clones take turns, like sink handles that each
+/// report only their own flush: a handle takes the turn when it becomes ready
+/// and keeps it until its flush completes or the handle is dropped.
+struct TurnSink<A> {
+    inner: RecordingSink<A>,
+    turn: Arc<AtomicBool>,
+    holds: bool,
+    /// While set, flushes stay pending.
+    stall_flush: Arc<AtomicBool>,
+}
+
+impl<A> TurnSink<A> {
+    fn new(mode: Mode) -> Self {
+        Self {
+            inner: RecordingSink::new(mode),
+            turn: Arc::default(),
+            holds: false,
+            stall_flush: Arc::default(),
+        }
+    }
+
+    fn release(&mut self) {
+        if std::mem::take(&mut self.holds) {
+            self.turn.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+impl<A: Clone> Clone for TurnSink<A> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            turn: self.turn.clone(),
+            holds: false,
+            stall_flush: self.stall_flush.clone(),
+        }
+    }
+}
+
+impl<A> Drop for TurnSink<A> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl<A> Sink<Task<Vec<u8>>> for TurnSink<A> {
+    type Error = std::io::Error;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if !self.holds {
+            if self.turn.swap(true, Ordering::SeqCst) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.holds = true;
+        }
+        let ready = Pin::new(&mut self.inner).poll_ready(cx);
+        if matches!(ready, Poll::Ready(Err(_))) {
+            self.release();
+        }
+        ready
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, task: Task<Vec<u8>>) -> Result<(), Self::Error> {
+        Pin::new(&mut self.inner).start_send(task)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if self.stall_flush.load(Ordering::SeqCst) {
+            return Poll::Pending;
+        }
+        let flushed = Pin::new(&mut self.inner).poll_flush(cx);
+        if flushed.is_ready() {
+            self.release();
+        }
+        flushed
+    }
+
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.poll_flush(cx)
+    }
+}
+
+impl<A> WireFormatBackend for TurnSink<A> {
+    type Codec = JsonCodec;
+    type Compact = Vec<u8>;
+
+    fn codec(&self) -> &Self::Codec {
+        self.inner.codec()
+    }
+}
+
+impl<A> BackendConfig for TurnSink<A> {
     type Args = A;
     type Id = RandomId;
     type Kind = miju_core::backend::finalize::Durable;

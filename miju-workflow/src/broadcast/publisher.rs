@@ -29,9 +29,10 @@ pub struct Publisher<Args, B> {
 #[derive(Clone)]
 struct Member<B> {
     subscriber: String,
+    /// Never sent through directly: each send uses a clone of it.
     backend: B,
-    /// Set once sending to this backend panicked. Its state is then unknown,
-    /// so this publisher does not poll it again.
+    /// Set once a send to this subscriber panicked. The backend's state is
+    /// then unknown, so this publisher does not send to it again.
     panicked: bool,
 }
 
@@ -57,6 +58,7 @@ where
     B: Sink<Task<Compact>>
         + WireFormatBackend<Compact = Compact>
         + BackendConfig<Args = Args>
+        + Clone
         + Unpin,
     B::Error: Into<BoxDynError>,
     B::Codec: Codec<Args, Compact = Compact>,
@@ -69,8 +71,11 @@ where
     /// task ID, to every subscriber in declaration order.
     ///
     /// Each send has the same guarantees as sending a task to that backend
-    /// directly, for example with `TaskSink::push`. Success means each listed
-    /// delivery was accepted by its backend, not that any handler ran. A
+    /// directly, for example with `TaskSink::push`. It goes through a fresh
+    /// clone of the subscriber's handle, which is dropped when the send ends,
+    /// panics or is cancelled, so the backend releases anything the handle
+    /// held, such as a lock or its turn on a shared sink. Success means each
+    /// listed delivery was accepted by its backend, not that any handler ran. A
     /// subscriber whose send fails is recorded in [`PublishReceipt::failures`],
     /// with the task ID and a [`FailureKind`] saying whether the backend may
     /// still hold the task. A failure does not stop delivery to the others, and
@@ -78,8 +83,8 @@ where
     /// again.
     ///
     /// A panic while sending to one subscriber is caught, so the other
-    /// subscribers still receive the task. This publisher then stops using that
-    /// subscriber's handle and reports later publications to it as
+    /// subscribers still receive the task. This publisher then stops sending to
+    /// that subscriber and reports later publications to it as
     /// [`FailureKind::Disabled`]; a new publisher from
     /// [`Broadcast::publisher`](super::Broadcast::publisher) tries it again.
     /// Catching requires the default `panic = "unwind"` strategy.
@@ -125,10 +130,13 @@ where
             let task = TaskBuilder::new(compact.clone())
                 .task_id(task_id.clone())
                 .build();
-            let backend = &mut member.backend;
+            // Each send uses its own clone, dropped when the send ends, panics
+            // or is cancelled, so the backend releases whatever it held.
+            let backend = member.backend.clone();
             // `handed_over` records how far the send got if it panics.
             let mut handed_over = false;
             let sent = AssertUnwindSafe(async {
+                let mut backend = backend;
                 poll_fn(|cx| backend.poll_ready_unpin(cx))
                     .await
                     .map_err(|error| (FailureKind::NotSent, error.into()))?;

@@ -680,7 +680,11 @@ publication order only with a FIFO backend and middleware that keeps order:
 `filter_async`, for example, can let a later task through first. Tasks published
 before a worker starts wait in its queue. Each `publisher()` owns its own
 handles, so publishers on different threads publish concurrently without a lock
-in this layer. Concurrent publishers have no global order across subscribers.
+in this layer. Each send goes through a fresh clone of the subscriber's handle,
+dropped when the send ends, panics or is cancelled, so a backend whose handles
+hold a lock or a turn on a shared sink never leaves another publisher waiting
+on a handle that is no longer used. Concurrent publishers have no global order
+across subscribers.
 Handler completion order follows the worker's concurrency settings.
 
 The predicate runs inside the worker's service call, on the worker's task. Keep
