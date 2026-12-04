@@ -116,14 +116,13 @@ impl FetchById for Probe {
 fn fixture() -> (Shared<Probe>, Arc<Gate>, oneshot::Sender<()>) {
     let gate = Arc::new(Gate::default());
     let (tx, rx) = oneshot::channel();
-    (
-        Shared::new(Probe {
-            gate: gate.clone(),
-            lookup: Some(rx),
-        }),
-        gate,
-        tx,
-    )
+    let mut shared = Shared::new(Probe {
+        gate: gate.clone(),
+        lookup: Some(rx),
+    });
+    // A sent task gives sink flush and close work of this handle to wait for.
+    Sink::start_send(Pin::new(&mut shared), Task::new(0)).unwrap();
+    (shared, gate, tx)
 }
 fn poll(shared: &mut Shared<Probe>, operation: usize, cx: &mut Context<'_>) -> Poll<()> {
     let worker = WorkerContext::new("operation-waiters");

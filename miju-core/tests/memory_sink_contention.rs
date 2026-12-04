@@ -87,6 +87,8 @@ fn check_unlock_notification(operation: Operation) {
         sender.sink_map_err(MemoryStorageError::SendError),
     )));
     let mut sink = MemorySink::new(Arc::clone(&shared));
+    // Every operation reaches the underlying sink once the handle has sent a task.
+    sink.start_send_unpin(Task::new(1)).unwrap();
     let held = shared.try_lock().unwrap();
     let notifications = Arc::new(Notifications::default());
     let waker = Waker::from(Arc::clone(&notifications));

@@ -43,7 +43,10 @@ impl Wake for Count {
 }
 fn setup() -> (MemorySink<u32>, Shared) {
     let shared: Shared = Arc::new(Mutex::new(Box::new(Inner)));
-    (MemorySink::new(shared.clone()), shared)
+    let mut sink = MemorySink::new(shared.clone());
+    // Every operation reaches the underlying sink once the handle has sent a task.
+    Pin::new(&mut sink).start_send(Task::new(1)).unwrap();
+    (sink, shared)
 }
 fn counted() -> (Arc<Count>, Waker) {
     let count = Arc::new(Count::default());

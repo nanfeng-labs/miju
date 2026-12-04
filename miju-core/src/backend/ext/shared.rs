@@ -71,12 +71,31 @@ impl ArcWake for WakeRelay {
     }
 }
 
+/// Which handle may use the backend's sink, and who waits for it.
+#[derive(Debug, Default)]
+struct Writer {
+    owner: Option<usize>,
+    /// The owner was dropped with tasks in the sink; the next owner flushes
+    /// them and discards the result before it uses the sink.
+    abandoned: bool,
+    waiters: std::collections::HashMap<(usize, Operation), Waker>,
+}
+
+impl Writer {
+    /// Releases the sink and returns the waiters to wake once the lock is dropped.
+    fn release(&mut self) -> Vec<Waker> {
+        self.owner = None;
+        self.waiters.drain().map(|(_, waker)| waker).collect()
+    }
+}
+
 #[derive(Debug)]
 struct Inner<B> {
     backend: Mutex<B>,
     wakers: DashMap<(usize, Operation), Waker>,
     relay: Arc<WakeRelay>,
     next_key: std::sync::atomic::AtomicUsize,
+    writer: std::sync::Mutex<Writer>,
 }
 
 impl<B> Inner<B> {
@@ -126,6 +145,18 @@ impl<B> Drop for NotifyOnUnlock<'_, B> {
 /// `poll_flush`, and `poll_close` drain that buffer before delegating to the
 /// underlying backend. Because other handles still use that backend, `poll_close`
 /// flushes it instead of closing it, and may wait for backpressure like `poll_flush`.
+///
+/// The backend's sink reports one result for everything it accepted since its
+/// last flush, so one handle at a time may have tasks in it. A handle that sends
+/// a task into the backend owns the sink until its own flush or close completes,
+/// successfully or not, and gets the result of its own tasks only. Meanwhile
+/// other handles buffer their sends and wait in `poll_ready`, `poll_flush`, and
+/// `poll_close`. A handle with nothing sent or buffered returns from flush and
+/// close at once. Dropping the owner passes the sink on; the next owner flushes
+/// the dropped handle's tasks first and discards their result. A task that sends
+/// through one handle must flush, close, or drop it before it awaits readiness,
+/// flush, or close on another handle.
+///
 /// Each polling operation keeps its own waker, so backend and sink waits on the
 /// same handle can progress independently. Re-polling one operation replaces only
 /// its waker. Backend notifications wake registered handles through one shared relay;
@@ -144,6 +175,9 @@ pub struct Shared<B: WireFormatBackend> {
     waker_key: usize,
     codec: B::Codec,
     sink: VecDeque<Task<B::Compact>>,
+    /// This handle owns the backend's sink: it sent tasks into it that no
+    /// completed flush or close has covered yet.
+    sent: bool,
 }
 
 impl<B> Clone for Shared<B>
@@ -161,6 +195,7 @@ where
             waker_key,
             codec: self.codec.clone(),
             sink: Default::default(),
+            sent: false,
         }
     }
 }
@@ -178,11 +213,13 @@ where
                 next_key: AtomicUsize::new(1),
                 wakers: Default::default(),
                 relay: Default::default(),
+                writer: Default::default(),
             }
             .into(),
             waker_key: 0,
             codec,
             sink: VecDeque::new(),
+            sent: false,
         }
     }
 }
@@ -211,19 +248,100 @@ fn lock_blocking<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl<B: WireFormatBackend> Shared<B> {
-    fn poll_drain_buffer(
-        sink: &mut VecDeque<Task<B::Compact>>,
-        backend: &mut B,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), B::Error>>
-    where
-        B: Sink<Task<B::Compact>> + Unpin,
-    {
-        while !sink.is_empty() {
-            ready!(backend.poll_ready_unpin(cx))?;
-            backend.start_send_unpin(sink.pop_front().unwrap())?;
+    fn writer(&self) -> std::sync::MutexGuard<'_, Writer> {
+        self.inner
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Makes this handle the sink owner, or registers to be woken when the
+    /// current owner releases it.
+    fn poll_own_sink(&self, operation: Operation, cx: &Context<'_>) -> Poll<()> {
+        let key = (self.waker_key, operation);
+        let mut writer = self.writer();
+        match writer.owner {
+            Some(owner) if owner != self.waker_key => {
+                // Registered under the writer lock, so a release cannot miss it.
+                writer.waiters.insert(key, cx.waker().clone());
+                Poll::Pending
+            }
+            _ => {
+                writer.owner = Some(self.waker_key);
+                writer.waiters.remove(&key);
+                Poll::Ready(())
+            }
         }
-        Poll::Ready(Ok(()))
+    }
+
+    /// Releases the sink unless this handle has tasks in it.
+    fn release_sink(&self) {
+        if self.sent {
+            return;
+        }
+        let mut writer = self.writer();
+        if writer.owner == Some(self.waker_key) {
+            let waiters = writer.release();
+            drop(writer);
+            waiters.into_iter().for_each(Waker::wake);
+        }
+    }
+
+    /// As the sink owner: flushes an abandoned owner's tasks, drains this
+    /// handle's buffer, then runs `last` on the backend.
+    fn poll_owned_sink(
+        &mut self,
+        operation: Operation,
+        cx: &Context<'_>,
+        last: impl FnOnce(&mut B, &mut Context<'_>) -> Poll<Result<(), <B as Backend>::Error>>,
+    ) -> Poll<Result<(), <B as Backend>::Error>>
+    where
+        B: Sink<Task<B::Compact>, Error = <B as Backend>::Error> + Backend + Unpin,
+    {
+        ready!(self.poll_own_sink(operation, cx));
+        let key = (self.waker_key, operation);
+        let _notify;
+        let mut guard = ready!(Self::poll_lock(&self.inner, key, cx));
+        _notify = NotifyOnUnlock::new(&self.inner);
+        let waker = self.inner.relay.register(key, cx);
+        let mut cx = Context::from_waker(&waker);
+        if self.writer().abandoned {
+            // Nobody can receive the dropped handle's result.
+            let _ = ready!(guard.poll_flush_unpin(&mut cx));
+            self.writer().abandoned = false;
+        }
+        while !self.sink.is_empty() {
+            ready!(guard.poll_ready_unpin(&mut cx))?;
+            guard.start_send_unpin(self.sink.pop_front().unwrap())?;
+            self.sent = true;
+        }
+        last(&mut guard, &mut cx)
+    }
+
+    /// Flushes this handle's tasks; the shared backend stays open.
+    fn poll_flush_own(
+        &mut self,
+        operation: Operation,
+        cx: &Context<'_>,
+    ) -> Poll<Result<(), <B as Backend>::Error>>
+    where
+        B: Sink<Task<B::Compact>, Error = <B as Backend>::Error> + Backend + Unpin,
+    {
+        if !self.sent && self.sink.is_empty() {
+            // Whatever the backend's sink holds belongs to another handle.
+            return Poll::Ready(Ok(()));
+        }
+        let mut flushed = false;
+        let result = self.poll_owned_sink(operation, cx, |backend, cx| {
+            let result = backend.poll_flush_unpin(cx);
+            flushed = result.is_ready();
+            result
+        });
+        if flushed {
+            self.sent = false;
+        }
+        self.release_sink();
+        result
     }
 
     fn register_waker(inner: &Inner<B>, key: (usize, Operation), cx: &Context<'_>) {
@@ -318,49 +436,48 @@ where
     type Error = Err;
     fn start_send(self: Pin<&mut Self>, item: Task<B::Compact>) -> Result<(), Self::Error> {
         let this = self.get_mut();
-
-        let _notify;
-        if let Some(mut guard) = this.inner.backend.try_lock() {
-            _notify = NotifyOnUnlock::new(&this.inner);
-            guard.start_send_unpin(item)
-        } else {
-            this.sink.push_back(item);
-            Ok(())
+        // Send directly only as the sink owner with nothing buffered ahead of
+        // this task; otherwise buffer it for this handle's next drain.
+        let owns = this.sink.is_empty() && {
+            let mut writer = this.writer();
+            match writer.owner {
+                None if !writer.abandoned => {
+                    writer.owner = Some(this.waker_key);
+                    true
+                }
+                owner => owner == Some(this.waker_key),
+            }
+        };
+        if owns {
+            let _notify;
+            if let Some(mut guard) = this.inner.backend.try_lock() {
+                _notify = NotifyOnUnlock::new(&this.inner);
+                let result = guard.start_send_unpin(item);
+                this.sent |= result.is_ok();
+                this.release_sink();
+                return result;
+            }
+            this.release_sink();
         }
+        this.sink.push_back(item);
+        Ok(())
     }
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        let key = (this.waker_key, Operation::SinkReady);
-        let _notify;
-        let mut guard = ready!(Self::poll_lock(&this.inner, key, cx));
-        _notify = NotifyOnUnlock::new(&this.inner);
-        let waker = this.inner.relay.register(key, cx);
-        let mut cx = Context::from_waker(&waker);
-        ready!(Self::poll_drain_buffer(&mut this.sink, &mut guard, &mut cx))?;
-        guard.poll_ready_unpin(&mut cx)
+        let result = this.poll_owned_sink(Operation::SinkReady, cx, |backend, cx| {
+            backend.poll_ready_unpin(cx)
+        });
+        // Readiness alone reserves nothing: a later send may find another owner
+        // and wait in this handle's buffer.
+        this.release_sink();
+        result
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        let key = (this.waker_key, Operation::SinkFlush);
-        let _notify;
-        let mut guard = ready!(Self::poll_lock(&this.inner, key, cx));
-        _notify = NotifyOnUnlock::new(&this.inner);
-        let waker = this.inner.relay.register(key, cx);
-        let mut cx = Context::from_waker(&waker);
-        ready!(Self::poll_drain_buffer(&mut this.sink, &mut guard, &mut cx))?;
-        guard.poll_flush_unpin(&mut cx)
+        self.get_mut().poll_flush_own(Operation::SinkFlush, cx)
     }
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        let key = (this.waker_key, Operation::SinkClose);
-        let _notify;
-        let mut guard = ready!(Self::poll_lock(&this.inner, key, cx));
-        _notify = NotifyOnUnlock::new(&this.inner);
-        let waker = this.inner.relay.register(key, cx);
-        let mut cx = Context::from_waker(&waker);
-        ready!(Self::poll_drain_buffer(&mut this.sink, &mut guard, &mut cx))?;
         // Closing the shared backend would end it for every other handle.
-        guard.poll_flush_unpin(&mut cx)
+        self.get_mut().poll_flush_own(Operation::SinkClose, cx)
     }
 }
 
@@ -536,6 +653,18 @@ where
 
 impl<B: WireFormatBackend> Drop for Shared<B> {
     fn drop(&mut self) {
+        let mut writer = self.writer();
+        for operation in Operation::ALL {
+            writer.waiters.remove(&(self.waker_key, operation));
+        }
+        let waiters = if writer.owner == Some(self.waker_key) {
+            writer.abandoned |= self.sent;
+            writer.release()
+        } else {
+            Vec::new()
+        };
+        drop(writer);
+        waiters.into_iter().for_each(Waker::wake);
         let wakers = Operation::ALL.map(|operation| {
             let key = (self.waker_key, operation);
             self.inner.relay.wakers.remove(&key);
@@ -927,12 +1056,10 @@ mod tests {
             fn wake(self: Arc<Self>) {
                 let mut producer = self.producer.lock().unwrap();
                 let mut cx = Context::from_waker(noop_waker_ref());
-                assert!(matches!(
-                    producer.poll_ready_unpin(&mut cx),
-                    Poll::Ready(Ok(()))
-                ));
+                assert!(producer.inner.backend.try_lock().is_some());
                 producer.start_send_unpin(Task::new(9)).unwrap();
-                assert!(producer.poll_flush_unpin(&mut cx).is_ready());
+                // The notifying handle owns the sink until it flushes task 7.
+                assert!(producer.poll_flush_unpin(&mut cx).is_pending());
                 self.calls.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -954,6 +1081,14 @@ mod tests {
         assert!(producer.poll_ready_unpin(&mut quiet).is_ready());
         producer.start_send_unpin(Task::new(7)).unwrap();
         assert_eq!(wake.calls.load(Ordering::SeqCst), 1);
+        assert!(producer.poll_flush_unpin(&mut quiet).is_ready());
+        assert!(
+            wake.producer
+                .lock()
+                .unwrap()
+                .poll_flush_unpin(&mut quiet)
+                .is_ready()
+        );
         for expected in [7, 9] {
             assert!(Backend::poll_ready(&mut receiver, &mut quiet, &worker).is_ready());
             let Poll::Ready(Some(Ok(task))) = receiver.poll_next(&mut quiet, &worker) else {
@@ -1291,6 +1426,9 @@ mod tests {
             let mut quiet = Context::from_waker(noop_waker_ref());
             let mut lookup = Box::pin(manager.fetch_by_id(&id));
             assert!(lookup.as_mut().poll(&mut quiet).is_pending());
+            // Buffered tasks give flush and close something to wait for.
+            shared.start_send_unpin(Task::new(7)).unwrap();
+            active.start_send_unpin(Task::new(8)).unwrap();
             let (cancelled_count, cancelled_waker) = counter();
             let mut cancelled = Box::pin(futures_util::future::poll_fn(|cx| {
                 sink_poll(&mut shared, cx, op)
@@ -1344,6 +1482,7 @@ mod tests {
         let mut quiet = Context::from_waker(noop_waker_ref());
         let mut lookup = Box::pin(holder.fetch_by_id(&id));
         assert!(lookup.as_mut().poll(&mut quiet).is_pending());
+        shared.start_send_unpin(Task::new(7)).unwrap();
         let (count, waker) = counter();
         assert!(
             shared
@@ -1465,6 +1604,7 @@ mod tests {
     #[test]
     fn detached_wait_for_notifies_its_parent_handle() {
         let (mut shared, _tx) = setup();
+        shared.start_send_unpin(Task::new(7)).unwrap();
         let inner = shared.inner.clone();
         let mut result = shared.wait_for([TaskId::from(1_u64)]);
         let parent = Arc::new(std::sync::Mutex::new(shared));
@@ -1531,6 +1671,7 @@ mod tests {
             let mut quiet = Context::from_waker(noop_waker_ref());
             let mut lookup = Box::pin(manager.fetch_by_id(&id));
             assert!(lookup.as_mut().poll(&mut quiet).is_pending());
+            shared.start_send_unpin(Task::new(7)).unwrap();
             assert!(
                 shared
                     .poll_flush_unpin(&mut Context::from_waker(&waker))
@@ -1567,10 +1708,14 @@ mod tests {
                 receiver.take();
             }
             let guard = inner.backend.try_lock().unwrap();
+            // `shared` owns the sink, so wait on the lock as a worker.
             assert!(
-                waiting
-                    .poll_flush_unpin(&mut Context::from_waker(&waker))
-                    .is_pending()
+                Backend::poll_ready(
+                    &mut waiting,
+                    &mut Context::from_waker(&waker),
+                    &WorkerContext::new("waiting")
+                )
+                .is_pending()
             );
             drop(guard);
             let result = shared.poll_ready_unpin(&mut quiet);
@@ -1611,6 +1756,7 @@ mod tests {
         );
         drop(dropped);
         old_count.0.store(0, Ordering::SeqCst);
+        shared.start_send_unpin(Task::new(7)).unwrap();
         for _ in 0..3 {
             assert!(
                 shared
@@ -1704,6 +1850,7 @@ mod tests {
                 depth: depth.clone(),
                 maximum: maximum.clone(),
             }));
+            waiter.start_send_unpin(Task::new(1)).unwrap();
             assert!(
                 waiter
                     .poll_flush_unpin(&mut Context::from_waker(&waker))

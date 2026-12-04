@@ -28,6 +28,11 @@ async fn concurrent_duplicates_preserve_the_original_task() {
     ));
     sink.start_send_unpin(TaskBuilder::new(7).idempotency_key(key.clone()).build())
         .unwrap();
+    // Clones wait for this handle's turn until it flushes.
+    assert!(matches!(
+        sink.poll_flush_unpin(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
 
     for _ in 0..4 {
         let senders: Vec<_> = (0..4)

@@ -1,4 +1,4 @@
-//! A ready handle owns the next send until it sends, flushes, closes, or drops.
+//! A ready handle owns the next send; a handle that sent keeps the turn until its flush.
 
 use futures_util::{
     FutureExt, Sink, SinkExt, StreamExt, lock::Mutex as AsyncMutex, stream, task::noop_waker_ref,
@@ -87,6 +87,12 @@ fn ready(sink: &mut MemorySink<u32>) {
         Poll::Ready(Ok(()))
     ));
 }
+fn flush(sink: &mut MemorySink<u32>) {
+    assert!(matches!(
+        sink.poll_flush_unpin(&mut Context::from_waker(noop_waker_ref())),
+        Poll::Ready(Ok(()))
+    ));
+}
 
 #[test]
 fn clones_cannot_both_reserve_one_free_slot() {
@@ -100,6 +106,13 @@ fn clones_cannot_both_reserve_one_free_slot() {
             .is_pending()
     );
     first.start_send_unpin(Task::new(1)).unwrap();
+    assert!(
+        second
+            .poll_ready_unpin(&mut Context::from_waker(noop_waker_ref()))
+            .is_pending(),
+        "the sender keeps the turn until its flush"
+    );
+    flush(&mut first);
     assert_eq!(take(&state), 1);
     ready(&mut second);
     second.start_send_unpin(Task::new(2)).unwrap();
@@ -123,6 +136,7 @@ async fn releasing_unused_readiness_notifies_a_waiting_clone() {
             .start_send_unpin(TaskBuilder::new(1).idempotency_key("known").build())
             .unwrap();
         assert_eq!(take(&state), 1);
+        flush(&mut first);
         ready(&mut first);
         let mut second = first.clone();
         let notified = Arc::new(Notify::default());
@@ -203,17 +217,24 @@ fn backend_readiness_does_not_reserve_a_producer_slot() {
 }
 
 #[test]
-fn producer_close_flushes_accepted_tasks_without_waiting_for_unused_peer_readiness() {
+fn producer_close_waits_until_a_peer_flushes_its_own_tasks() {
     let (sender, mut receiver) = futures_channel::mpsc::unbounded::<Task<u32>>();
     let mut first = MemorySink::new(Arc::new(AsyncMutex::new(Box::new(
         sender.sink_map_err(MemoryStorageError::SendError),
     ))));
     let mut peer = first.clone();
     first.feed(Task::new(7)).now_or_never().unwrap().unwrap();
-    ready(&mut first);
-    peer.close()
+    let mut close = peer.close();
+    assert!(
+        close
+            .poll_unpin(&mut Context::from_waker(noop_waker_ref()))
+            .is_pending(),
+        "closing would flush the peer's task"
+    );
+    flush(&mut first);
+    close
         .now_or_never()
-        .expect("close must not wait for an unsent peer task")
+        .expect("close proceeds once the peer has flushed")
         .unwrap();
     assert_eq!(receiver.next().now_or_never().unwrap().unwrap().args, 7);
     assert!(receiver.next().now_or_never().unwrap().is_none());
@@ -246,13 +267,13 @@ fn context_clone_panic_releases_the_send_reservation() {
 }
 
 #[test]
-fn flush_of_delivered_work_does_not_wait_for_unused_peer_readiness() {
+fn flush_without_pending_tasks_does_not_wait_for_unused_peer_readiness() {
     let (sender, mut receiver) = futures_channel::mpsc::unbounded::<Task<u32>>();
     let mut first = MemorySink::new(Arc::new(AsyncMutex::new(Box::new(
         sender.sink_map_err(MemoryStorageError::SendError),
     ))));
     let mut peer = first.clone();
-    first.feed(Task::new(7)).now_or_never().unwrap().unwrap();
+    first.send(Task::new(7)).now_or_never().unwrap().unwrap();
     assert_eq!(receiver.next().now_or_never().unwrap().unwrap().args, 7);
     ready(&mut peer);
     first

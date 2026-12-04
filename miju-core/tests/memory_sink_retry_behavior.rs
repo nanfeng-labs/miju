@@ -96,7 +96,10 @@ fn setup(ready: bool) -> (MemorySink<u32>, SharedSink, Arc<Gate>) {
     let gate = Arc::new(Gate::default());
     gate.ready.store(ready, Ordering::SeqCst);
     let shared: SharedSink = Arc::new(Mutex::new(Box::new(GatedSink(Arc::clone(&gate)))));
-    (MemorySink::new(Arc::clone(&shared)), shared, gate)
+    let mut sink = MemorySink::new(Arc::clone(&shared));
+    // A flush only reaches the underlying sink for tasks this handle sent.
+    sink.start_send_unpin(Task::new(1)).unwrap();
+    (sink, shared, gate)
 }
 
 #[test]
@@ -195,6 +198,7 @@ fn clones_wait_independently_and_resuming_updates_the_waker() {
     );
     let first_waker = Waker::from(Arc::clone(&first_notifications));
     let second_waker = Waker::from(Arc::clone(&second_notifications));
+    // `first` waits for the sink lock; `second` waits for `first`'s turn.
     assert!(
         first
             .poll_close_unpin(&mut Context::from_waker(&first_waker))
@@ -202,7 +206,7 @@ fn clones_wait_independently_and_resuming_updates_the_waker() {
     );
     assert!(
         second
-            .poll_flush_unpin(&mut Context::from_waker(&second_waker))
+            .poll_ready_unpin(&mut Context::from_waker(&second_waker))
             .is_pending()
     );
     drop(held);
@@ -213,7 +217,7 @@ fn clones_wait_independently_and_resuming_updates_the_waker() {
         Poll::Ready(Ok(()))
     ));
     assert!(matches!(
-        second.poll_flush_unpin(&mut Context::from_waker(&second_waker)),
+        second.poll_ready_unpin(&mut Context::from_waker(&second_waker)),
         Poll::Ready(Ok(()))
     ));
 }
