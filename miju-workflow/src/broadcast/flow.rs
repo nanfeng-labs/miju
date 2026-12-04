@@ -6,7 +6,7 @@ use miju_core::backend::{
     finalize::{DurableBackend, FinalizeBackend},
 };
 
-use super::{Publisher, publisher::SharedSenders};
+use super::Publisher;
 use crate::in_memory::InMemoryWorkflow;
 
 /// Declares a broadcast and the subscribers that receive every publication.
@@ -88,11 +88,7 @@ impl<Args> BroadcastFlow<Args> {
     /// ```
     ///
     /// Every backend must use the same wire format, because [`Publisher::publish`]
-    /// encodes once with the first subscriber's codec. For backends whose clones
-    /// share pending writes, submit through publishers from the same broadcast
-    /// so each flush belongs to its own delivery. Worker polling and shutdown
-    /// must also preserve each producer's flush result. Use independent reader
-    /// and writer state when the underlying transport consumes errors on read.
+    /// encodes once with the first subscriber's codec.
     ///
     /// # Errors
     ///
@@ -125,7 +121,6 @@ impl<Args> BroadcastFlow<Args> {
         Ok(Broadcast {
             name: self.name,
             members,
-            senders: Default::default(),
             _marker: PhantomData,
         })
     }
@@ -160,7 +155,6 @@ impl<Args> fmt::Debug for BroadcastFlow<Args> {
 pub struct Broadcast<Args, B> {
     name: String,
     members: Vec<(String, B)>,
-    senders: SharedSenders<B>,
     _marker: PhantomData<fn(Args)>,
 }
 
@@ -192,15 +186,13 @@ impl<Args, B: Clone> Broadcast<Args, B> {
             .map(|(_, backend)| backend.clone())
     }
 
-    /// A publisher for these subscribers.
+    /// A new publisher that owns clones of every subscriber's backend handle.
     ///
-    /// Publishers from this broadcast and its clones share a sending handle per
-    /// subscriber. They serialize sends to that subscriber and share its disabled
-    /// state after a sink error. To resume a failed subscriber, build a broadcast
-    /// with a working backend for that queue.
+    /// Create one publisher per producer task; publishers do not share a lock
+    /// with each other in this layer.
     #[must_use]
     pub fn publisher(&self) -> Publisher<Args, B> {
-        Publisher::new(&self.members, &self.senders)
+        Publisher::new(self.members.clone())
     }
 }
 
@@ -209,7 +201,6 @@ impl<Args, B: Clone> Clone for Broadcast<Args, B> {
         Self {
             name: self.name.clone(),
             members: self.members.clone(),
-            senders: self.senders.clone(),
             _marker: PhantomData,
         }
     }

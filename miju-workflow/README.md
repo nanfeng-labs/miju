@@ -658,52 +658,50 @@ identifies the publication. Its `deliveries` field lists tasks accepted by a bac
 Each worker's result is available separately under its delivery ID. Check
 `failures` even when `publish` returns `Ok`.
 
-- `NotSent` means the sink failed before the task was handed to it.
+- `NotSent` means the backend failed, or panicked, before taking the task.
 - `Unconfirmed` means the task may still run. Use its delivery ID to check
   the backend before deciding whether to resend that subscriber's task.
-- `Disabled` means this broadcast skipped the subscriber after an earlier
-  failure. All its publishers share that state, including newly created ones.
-  Recovery requires a working sink in a newly built broadcast.
+- `Disabled` means sending to that subscriber panicked during an earlier
+  publication by the same publisher, so it was not tried. A new `publisher()`
+  tries it again.
 
-A failed subscriber leaves earlier deliveries intact and publishing continues
-with the remaining subscribers. An encoding error returns `PublishError::Codec`
-before any send. A broadcast without subscribers returns an empty receipt.
+Each send has the guarantees of sending to that backend directly, whatever the
+backend. An error affects only that delivery: the next publication sends to the
+subscriber again, so a transient error on a durable backend does not stop later
+deliveries. A panic while sending to one subscriber is caught, so the others
+still receive the task; this needs the default `panic = "unwind"`. A failed
+subscriber leaves earlier deliveries intact and publishing continues with the
+remaining subscribers. An encoding error returns `PublishError::Codec` before
+any send. A broadcast without subscribers returns an empty receipt.
 
 Each subscriber's in-memory queue keeps one publisher's tasks in publication
 order. The predicate sees tasks in the order they reach `when`, which matches
 publication order only with a FIFO backend and middleware that keeps order:
 `filter_async`, for example, can let a later task through first. Tasks published
-before a worker starts wait in its queue. Publishers on different threads can
-publish concurrently. For each subscriber they serialize the send through its flush,
-so that each receipt reflects its own task. Concurrent publishers have no
-global order across subscribers. Handler completion order follows
-the worker's concurrency settings.
+before a worker starts wait in its queue. Each `publisher()` owns its own
+handles, so publishers on different threads publish concurrently without a lock
+in this layer. Concurrent publishers have no global order across subscribers.
+Handler completion order follows the worker's concurrency settings.
 
 The predicate runs inside the worker's service call, on the worker's task. Keep
 it cheap, non-blocking and pure: a blocking predicate occupies a runtime thread,
 and a retry layer runs it again after a handler error. Declining does not emit
 an error event or trigger a retry. Middleware added to the worker still sees
-skipped tasks, so rate limits and timeouts apply to them too. Only an accepted
-task waits for the inner service to become ready. Idle and skipping workers
-leave shared handler capacity available to their peers. Each `When::new` service
-can hold one accepted task waiting for dispatch. Once the inner call starts, the
-next task can enter while the previous response is still running. That call
-starts from the accepted task's response future, so a caller outside a worker
-must poll the response before waiting for readiness again. miju workers do this,
-and `when` calls task functions directly. With `catch_panic`, a panic in the
-predicate or handler fails that delivery. An uncaught panic stops the affected
-worker's task.
+skipped tasks, so rate limits and timeouts apply to them too. Inside `when`, a
+skipped task releases any capacity the handler service reserved in `poll_ready`,
+such as a shared concurrency permit; this is why the wrapped handler or service
+must be `Clone`. With `catch_panic`, a panic in the predicate or handler fails
+that delivery. An uncaught panic stops the affected worker's task.
 
 Membership is fixed when the broadcast is built. The in-memory queues are
-process-local, unbounded and not persistent. A subscriber whose worker has
-stopped keeps accumulating tasks while the `Broadcast` or any `Publisher` holds
-its handle. `publish` awaits subscribers one at a time, so a backend that
-applies backpressure delays the subscribers after it. Dropping a `publish`
-future can leave a partial delivery without a receipt. If a task was handed
-to a sink and its flush is still pending, the next publisher finishes that
-flush before handing over its own task. If the earlier flush fails, the new
-delivery is recorded as `Disabled`. Every subscriber must use the same wire
-format because the first subscriber's codec encodes the publication.
+process-local, unbounded and not persistent; `build_with` also accepts durable
+backends, such as one `Shared<JsonStorage>` per subscriber. A subscriber whose
+worker has stopped keeps accumulating tasks while the `Broadcast` or any
+`Publisher` holds its handle. `publish` awaits subscribers one at a time, so a
+backend that applies backpressure delays the subscribers after it. Dropping a
+`publish` future can leave a partial delivery without a receipt. Every
+subscriber must use the same wire format because the first subscriber's codec
+encodes the publication.
 
 ## Backends and task submission
 
@@ -730,11 +728,8 @@ inside `TaskResult.result`.
 Results are process-local, unbounded, and retained after being read. There is no
 persistence or automatic eviction. Wait streams own independent registrations
 and remove them when dropped.
-
-With `InMemoryWorkflow::new_with`, workers drive the receive stream and
-producers flush their own writes. If you batch tasks with `SinkExt::feed`,
-call `SinkExt::flush` on the producer to observe the write result.
-`SinkExt::send` already includes this flush.
+Reusing the in-memory sink after a failed send to a closed channel can also panic;
+the underlying error mapper is consumed by its first failure.
 
 The backend delivers queued tasks without enforcing scheduling timestamps.
 For temporary-file integration, `miju-file-storage::JsonStorage` remains available

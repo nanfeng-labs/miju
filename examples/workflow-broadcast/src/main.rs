@@ -105,6 +105,7 @@ async fn main() -> Result<(), BoxDynError> {
         info!(
             order_id,
             deliveries = receipt.deliveries.len(),
+            failures = receipt.failures.len(),
             "Order published"
         );
         receipts.push((order_id, receipt));

@@ -1,12 +1,7 @@
-use std::{
-    fmt,
-    future::poll_fn,
-    marker::PhantomData,
-    sync::{Arc, OnceLock},
-};
+use std::{any::Any, fmt, future::poll_fn, marker::PhantomData, panic::AssertUnwindSafe};
 
 use futures_sink::Sink;
-use futures_util::{SinkExt, lock::Mutex};
+use futures_util::{FutureExt, SinkExt};
 use miju_core::{
     backend::{
         BackendConfig, WireFormatBackend,
@@ -23,47 +18,35 @@ use miju_core::{
 
 /// Sends each publication to every subscriber of a broadcast.
 ///
-/// Created by [`Broadcast::publisher`](super::Broadcast::publisher). Publishers
-/// can run on different threads. They take turns submitting to each subscriber
-/// so each receipt describes its own send.
+/// Created by [`Broadcast::publisher`](super::Broadcast::publisher). It owns its
+/// own clones of the subscriber backends, so publishers on different threads do
+/// not contend for a lock in this layer.
 pub struct Publisher<Args, B> {
-    members: Arc<[Member<B>]>,
-    encoder: Option<B>,
+    members: Vec<Member<B>>,
     _marker: PhantomData<fn(Args)>,
 }
 
-// Initialize the sending handles when a cloneable broadcast first needs them.
-// Broadcast clones made before the first publisher share the same handles too.
-pub(super) type SharedSenders<B> = Arc<OnceLock<Arc<[Member<B>]>>>;
-
-pub(super) struct Member<B> {
+#[derive(Clone)]
+struct Member<B> {
     subscriber: String,
-    sender: Mutex<Option<Sender<B>>>,
-}
-
-struct Sender<B> {
     backend: B,
-    // Remains set if the publisher is cancelled during flush.
-    flushing: bool,
+    /// Set once sending to this backend panicked. Its state is then unknown,
+    /// so this publisher does not poll it again.
+    panicked: bool,
 }
 
-impl<Args, B: Clone> Publisher<Args, B> {
-    pub(super) fn new(backends: &[(String, B)], senders: &SharedSenders<B>) -> Self {
-        let members = senders.get_or_init(|| {
-            backends
-                .iter()
-                .map(|(subscriber, backend)| Member {
-                    subscriber: subscriber.clone(),
-                    sender: Mutex::new(Some(Sender {
-                        backend: backend.clone(),
-                        flushing: false,
-                    })),
-                })
-                .collect()
-        });
+impl<Args, B> Publisher<Args, B> {
+    pub(super) fn new(members: Vec<(String, B)>) -> Self {
+        let members = members
+            .into_iter()
+            .map(|(subscriber, backend)| Member {
+                subscriber,
+                backend,
+                panicked: false,
+            })
+            .collect();
         Self {
-            members: Arc::clone(members),
-            encoder: backends.first().map(|(_, backend)| backend.clone()),
+            members,
             _marker: PhantomData,
         }
     }
@@ -85,24 +68,26 @@ where
     /// Publishes `args` once: encodes it once and sends one task, with a fresh
     /// task ID, to every subscriber in declaration order.
     ///
-    /// Success means each listed delivery was accepted by its backend, not that
-    /// any handler ran. A subscriber whose send fails is recorded in
-    /// [`PublishReceipt::failures`], with the task ID and a [`FailureKind`]
-    /// saying whether the backend may still hold the task. A failure does not
-    /// stop delivery to the others, and there is no rollback.
+    /// Each send has the same guarantees as sending a task to that backend
+    /// directly, for example with `TaskSink::push`. Success means each listed
+    /// delivery was accepted by its backend, not that any handler ran. A
+    /// subscriber whose send fails is recorded in [`PublishReceipt::failures`],
+    /// with the task ID and a [`FailureKind`] saying whether the backend may
+    /// still hold the task. A failure does not stop delivery to the others, and
+    /// there is no rollback. The next publication sends to that subscriber
+    /// again.
     ///
-    /// A backend error disables that sending handle for all publishers of this
-    /// broadcast and its clones. Later publications record that subscriber as
-    /// [`FailureKind::Disabled`]. To resume delivery, build a broadcast with a
-    /// working backend for the affected queue.
+    /// A panic while sending to one subscriber is caught, so the other
+    /// subscribers still receive the task. This publisher then stops using that
+    /// subscriber's handle and reports later publications to it as
+    /// [`FailureKind::Disabled`]; a new publisher from
+    /// [`Broadcast::publisher`](super::Broadcast::publisher) tries it again.
+    /// Catching requires the default `panic = "unwind"` strategy.
     ///
     /// Sends are awaited one at a time, so a backend that applies backpressure
     /// delays the subscribers after it. Dropping the future before it completes
     /// can leave the task with some subscribers and not others, and the receipt
-    /// is lost. If a send had already started, the next publisher finishes its
-    /// flush before starting another task for that subscriber. A failure of that
-    /// flush marks the new task as [`FailureKind::Disabled`]. A broadcast
-    /// without subscribers returns an empty receipt.
+    /// is lost. A broadcast without subscribers returns an empty receipt.
     ///
     /// # Errors
     ///
@@ -115,40 +100,69 @@ where
             deliveries: Vec::with_capacity(self.members.len()),
             failures: Vec::new(),
         };
-        let Some(encoder) = &self.encoder else {
+        let Some(first) = self.members.first() else {
             return Ok(receipt);
         };
-        let compact = encoder
+        let compact = first
+            .backend
             .codec()
             .encode(&args)
             .map_err(|error| PublishError::Codec(error.into()))?;
         drop(args);
-        for member in self.members.iter() {
+        for member in &mut self.members {
             let subscriber = member.subscriber.clone();
             let task_id = B::Id::generate();
-            let mut slot = member.sender.lock().await;
-            let (kind, error) = if let Some(sender) = slot.as_mut() {
-                let task = TaskBuilder::new(compact.clone())
-                    .task_id(task_id.clone())
-                    .build();
-                match sender.send(task).await {
-                    Ok(()) => {
-                        receipt.deliveries.push(Delivery {
-                            subscriber,
-                            task_id,
-                        });
-                        continue;
-                    }
-                    Err((kind, error)) => {
-                        *slot = None;
-                        (kind, error.into())
-                    }
+            if member.panicked {
+                receipt.failures.push(DeliveryFailure {
+                    subscriber,
+                    task_id,
+                    kind: FailureKind::Disabled,
+                    error: "sending to this subscriber panicked during an earlier publication"
+                        .into(),
+                });
+                continue;
+            }
+            let task = TaskBuilder::new(compact.clone())
+                .task_id(task_id.clone())
+                .build();
+            let backend = &mut member.backend;
+            // `handed_over` records how far the send got if it panics.
+            let mut handed_over = false;
+            let sent = AssertUnwindSafe(async {
+                poll_fn(|cx| backend.poll_ready_unpin(cx))
+                    .await
+                    .map_err(|error| (FailureKind::NotSent, error.into()))?;
+                // The `Sink` contract does not say whether a failed
+                // `start_send` kept the task, so it counts as unconfirmed.
+                handed_over = true;
+                backend
+                    .start_send_unpin(task)
+                    .map_err(|error| (FailureKind::Unconfirmed, error.into()))?;
+                backend
+                    .flush()
+                    .await
+                    .map_err(|error| (FailureKind::Unconfirmed, error.into()))
+            })
+            .catch_unwind()
+            .await;
+            let (kind, error) = match sent {
+                Ok(Ok(())) => {
+                    receipt.deliveries.push(Delivery {
+                        subscriber,
+                        task_id,
+                    });
+                    continue;
                 }
-            } else {
-                (
-                    FailureKind::Disabled,
-                    "the backend returned an error during an earlier publication".into(),
-                )
+                Ok(Err(failure)) => failure,
+                Err(panic) => {
+                    member.panicked = true;
+                    let kind = if handed_over {
+                        FailureKind::Unconfirmed
+                    } else {
+                        FailureKind::NotSent
+                    };
+                    (kind, panic_error(panic.as_ref()))
+                }
             };
             receipt.failures.push(DeliveryFailure {
                 subscriber,
@@ -161,42 +175,19 @@ where
     }
 }
 
-impl<B> Sender<B> {
-    async fn send<T>(&mut self, task: T) -> Result<(), (FailureKind, B::Error)>
-    where
-        B: Sink<T> + Unpin,
-    {
-        // A previous caller may have dropped its future after start_send.
-        // Settle that task before assigning any flush result to this one.
-        if self.flushing {
-            self.backend
-                .flush()
-                .await
-                .map_err(|e| (FailureKind::Disabled, e))?;
-            self.flushing = false;
-        }
-        poll_fn(|cx| self.backend.poll_ready_unpin(cx))
-            .await
-            .map_err(|e| (FailureKind::NotSent, e))?;
-        // A failed start_send can still have accepted the task.
-        self.backend
-            .start_send_unpin(task)
-            .map_err(|e| (FailureKind::Unconfirmed, e))?;
-        self.flushing = true;
-        self.backend
-            .flush()
-            .await
-            .map_err(|e| (FailureKind::Unconfirmed, e))?;
-        self.flushing = false;
-        Ok(())
-    }
+fn panic_error(panic: &(dyn Any + Send)) -> BoxDynError {
+    let message = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("a non-string payload");
+    format!("sending to this subscriber panicked: {message}").into()
 }
 
 impl<Args, B: Clone> Clone for Publisher<Args, B> {
     fn clone(&self) -> Self {
         Self {
-            members: Arc::clone(&self.members),
-            encoder: self.encoder.clone(),
+            members: self.members.clone(),
             _marker: PhantomData,
         }
     }
@@ -241,7 +232,7 @@ pub struct DeliveryFailure {
     pub task_id: TaskId,
     /// How far the send got.
     pub kind: FailureKind,
-    /// The backend's error, or a description for
+    /// The backend's error, the panic message, or a description for
     /// [`Disabled`](FailureKind::Disabled).
     pub error: BoxDynError,
 }
@@ -251,15 +242,15 @@ pub struct DeliveryFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FailureKind {
-    /// The backend reported an error before taking the task, so nothing was
-    /// enqueued. Sending it again cannot create a duplicate.
+    /// The backend reported an error, or panicked, before taking the task, so
+    /// nothing was enqueued. Sending it again cannot create a duplicate.
     NotSent,
-    /// The backend took the task and then reported an error, so the task may
-    /// still be delivered. Look it up by [`DeliveryFailure::task_id`] before
-    /// sending it again.
+    /// The backend took the task and then reported an error or panicked, so
+    /// the task may still be delivered. Look it up by
+    /// [`DeliveryFailure::task_id`] before sending it again.
     Unconfirmed,
-    /// The subscriber's sending handle failed on a previous task. This task
-    /// was never passed to the backend.
+    /// Sending to this subscriber panicked during an earlier publication by
+    /// this publisher, so it did not try again. Nothing was enqueued.
     Disabled,
 }
 
