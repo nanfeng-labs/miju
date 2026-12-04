@@ -45,7 +45,7 @@ jobs:
 
           with open(sys.argv[1], encoding="utf-8") as file:
               metadata = json.load(file)
-          order = ["miju-core", "miju-codec", "miju-file-storage", "miju-workflow", "miju"]
+          order = ["miju-core", "miju-codec", "miju-file-storage", "miju", "miju-workflow"]
           packages = {package["name"]: package for package in metadata["packages"]}
           version = packages["miju-core"]["version"]
           if os.environ["RELEASE_TAG"] != f"v{version}":
@@ -104,16 +104,16 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: cargo publish --registry crates-io --locked -p miju-file-storage
-      - name: publish miju-workflow
-        if: steps.versions.outputs.miju_workflow == 'pending'
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --registry crates-io --locked -p miju-workflow
       - name: publish miju
         if: steps.versions.outputs.miju == 'pending'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: cargo publish --registry crates-io --locked -p miju
+      - name: publish miju-workflow
+        if: steps.versions.outputs.miju_workflow == 'pending'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --registry crates-io --locked -p miju-workflow
 
   full-changelog:
     if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
