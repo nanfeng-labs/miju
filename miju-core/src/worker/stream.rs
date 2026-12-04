@@ -12,8 +12,8 @@ use crate::{
     backend::Backend,
     error::{BoxDynError, WorkerError},
     worker::{
-        CallAllUnordered, call_all::CallAllError, context::WorkerContext, event::Event,
-        handle::WorkerHandle,
+        CallAllUnordered, call_all::CallAllError, capacity::SharedCapacity, context::WorkerContext,
+        event::Event, handle::WorkerHandle,
     },
 };
 
@@ -43,8 +43,13 @@ where
     Svc: Service<B::Task>,
     B: Backend + Unpin,
 {
-    pub(super) fn new(service: Svc, backend: B, worker: &WorkerContext) -> Self {
-        let call_all = CallAllUnordered::new(service, backend, worker.clone());
+    pub(super) fn new(
+        service: Svc,
+        backend: B,
+        worker: &WorkerContext,
+        capacity: Option<SharedCapacity>,
+    ) -> Self {
+        let call_all = CallAllUnordered::new(service, backend, worker.clone(), capacity);
         let handle = WorkerHandle::new(worker.clone());
         Self {
             phase: WorkerPhase::Start,
@@ -131,7 +136,7 @@ mod tests {
     fn handle_error_done_phase_still_finalizes_its_started_owner() {
         let worker = WorkerContext::new("handle-error");
         let service = task_fn(|_: u32| ready(()));
-        let mut stream = WorkerStream::new(service, VecDequeBackend::new(), &worker);
+        let mut stream = WorkerStream::new(service, VecDequeBackend::new(), &worker, None);
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(
             stream.poll_next_unpin(&mut cx),

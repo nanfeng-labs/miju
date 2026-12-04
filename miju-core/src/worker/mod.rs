@@ -88,6 +88,7 @@ use crate::monitor::shutdown::Shutdown;
 use crate::task::Task;
 use crate::task::data::Data;
 use crate::worker::call_all::CallAllUnordered;
+use crate::worker::capacity::SharedCapacity;
 use crate::worker::context::WorkerContext;
 use crate::worker::event::{Event, RawEventListener};
 use crate::worker::lifecycle::{LifecycleLayer, LifecycleService};
@@ -100,6 +101,7 @@ use tower_service::Service;
 
 pub mod builder;
 pub mod call_all;
+pub mod capacity;
 pub mod context;
 pub mod event;
 pub mod ext;
@@ -150,6 +152,7 @@ pub struct Worker<Args, Backend, Svc, Middleware> {
     pub(crate) task_marker: PhantomData<Args>,
     pub(crate) shutdown: Option<Shutdown>,
     pub(crate) event_handler: RawEventListener,
+    pub(crate) capacity: Option<SharedCapacity>,
 }
 
 impl<Args, B, Svc, Middleware> fmt::Debug for Worker<Args, B, Svc, Middleware>
@@ -176,6 +179,7 @@ impl<Args, B, Svc, M> Worker<Args, B, Svc, M> {
             task_marker: PhantomData,
             shutdown: None,
             event_handler: Box::new(|_, _| {}),
+            capacity: None,
         }
     }
 }
@@ -418,7 +422,7 @@ where
             .service(self.service);
         let w = ctx.clone();
         StreamExt::inspect(
-            WorkerStream::new(service, backend, ctx),
+            WorkerStream::new(service, backend, ctx, self.capacity),
             move |res| match &res {
                 Ok(e) => {
                     w.emit_event(e);

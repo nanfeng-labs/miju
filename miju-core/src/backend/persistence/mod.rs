@@ -1773,6 +1773,79 @@ mod tests {
             .run()
     }
 
+    /// A worker sharing `capacity` that stops after its first task.
+    fn capacity_worker(
+        provider: Provider,
+        driver: Persisted<Provider>,
+        worker: WorkerContext,
+        capacity: &crate::worker::capacity::SharedCapacity,
+    ) -> impl Future<Output = Result<(), crate::error::WorkerError>> {
+        use crate::worker::{event::Event, ext::event_listener::EventListenerExt};
+        WorkerBuilder::new(worker)
+            .backend(Adapter {
+                driver,
+                codec: NumberCodec { fail: false },
+                batch_size: 1,
+            })
+            .share_capacity(capacity)
+            .on_event(|worker, event| {
+                if matches!(event, Event::Success(_)) && worker.is_running() {
+                    worker.stop().unwrap();
+                }
+            })
+            .build(move |value: u32, id: TaskId| {
+                let provider = provider.clone();
+                async move {
+                    provider.0.lock().unwrap().executed_ids.push(id);
+                    Ok::<_, io::Error>(value + 1)
+                }
+            })
+            .run()
+    }
+
+    #[test]
+    fn idle_worker_returns_its_shared_capacity_slot_after_an_empty_fetch() {
+        let capacity = crate::worker::capacity::SharedCapacity::new(1);
+        let (idle_provider, idle_driver, idle_worker) = fixture();
+        let mut idle = Box::pin(capacity_worker(
+            idle_provider.clone(),
+            idle_driver,
+            idle_worker.clone(),
+            &capacity,
+        ));
+        for _ in 0..32 {
+            assert!(idle.as_mut().now_or_never().is_none());
+        }
+        assert!(idle_provider.0.lock().unwrap().calls.contains(&"fetch"));
+        assert_eq!(capacity.available(), 1, "the idle worker kept its slot");
+
+        let (busy_provider, busy_driver, _) = fixture();
+        busy_provider
+            .0
+            .lock()
+            .unwrap()
+            .batches
+            .push_back(vec![task(1)]);
+        let mut busy = Box::pin(capacity_worker(
+            busy_provider.clone(),
+            busy_driver,
+            WorkerContext::new("busy"),
+            &capacity,
+        ));
+        let result = (0..128).find_map(|_| busy.as_mut().now_or_never());
+        assert!(
+            matches!(result, Some(Ok(()))),
+            "the busy worker must run its task; provider records: {:?}",
+            busy_provider.0.lock().unwrap()
+        );
+        assert_eq!(busy_provider.0.lock().unwrap().executed_ids.len(), 1);
+
+        idle_worker.stop().unwrap();
+        let result = (0..128).find_map(|_| idle.as_mut().now_or_never());
+        assert!(matches!(result, Some(Ok(()))));
+        assert_eq!(capacity.available(), 1);
+    }
+
     #[test]
     fn buffered_worker_drains_lock_and_completion_events_before_stopping() {
         let (provider, driver, worker) = fixture();
