@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- feat(core): share worker capacity without holding it while idle ([#160](https://github.com/nanfeng-labs/miju/pull/160))
 - deps: update pin-project-lite to 0.2.19 ([#158](https://github.com/nanfeng-labs/miju/pull/158))
 - deps(deps): bump pin-project from 1.1.13 to 1.2.0 ([#155](https://github.com/nanfeng-labs/miju/pull/155))
 - deps(deps): bump rand from 0.10.3 to 0.10.4 ([#154](https://github.com/nanfeng-labs/miju/pull/154))
