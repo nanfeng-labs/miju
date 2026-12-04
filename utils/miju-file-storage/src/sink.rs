@@ -11,7 +11,7 @@ use miju_core::task::{
 use serde_json::Value;
 
 use crate::{
-    Adapter, FileStorage, PendingChange, SyncPolicy, error::FileStorageError, util::RawTask,
+    Adapter, FileStorage, PendingChange, Staged, SyncPolicy, error::FileStorageError, util::RawTask,
 };
 
 impl<A: Adapter + Unpin, Args: Unpin> Sink<Task<Value>> for FileStorage<Args, A> {
@@ -66,9 +66,12 @@ impl<A: Adapter + Unpin, Args: Unpin> Sink<Task<Value>> for FileStorage<Args, A>
                 .map_err(|_| FileStorageError::WouldBlockLock)?,
         );
         entries.push(entry);
-        pending.push(PendingChange::Append {
-            bytes,
-            offset: None,
+        pending.push(Staged {
+            owner: Some(this.owner.id),
+            change: PendingChange::Append {
+                bytes,
+                offset: None,
+            },
         });
         drop(pending);
         drop(entries);

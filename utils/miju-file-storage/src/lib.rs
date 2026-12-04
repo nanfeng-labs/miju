@@ -61,14 +61,17 @@ pub use self::shared::SharedJsonStore;
 pub use adapter::Adapter;
 
 /// Handles the sync policy for when to flush pending changes to disk.
+///
+/// Each handle applies its policy to the changes it stages itself. A worker's
+/// acknowledgements write each result when they store it, whatever the policy.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum SyncPolicy {
     /// Flush to disk after every change.
     Instant,
-    /// Accumulate changes; caller drives `tick()` on a timer.
+    /// Accumulate changes; caller drives each handle's `tick()` on a timer.
     Periodic(Duration),
-    /// Never flush automatically; caller drives `flush()`.
+    /// Never flush automatically; caller drives each handle's `flush()`.
     Manual,
 }
 
@@ -86,6 +89,52 @@ enum PendingChange {
         /// The fully serialized replacement line, including `\n`.
         new_bytes: Vec<u8>,
     },
+}
+
+/// A change waiting to be written, and the handle whose flush reports it.
+#[derive(Debug)]
+struct Staged {
+    /// The [`Owner`] id of the handle that staged it, or `None` once that
+    /// handle is dropped.
+    owner: Option<usize>,
+    change: PendingChange,
+}
+
+/// Identifies one storage handle's staged changes. Dropping it leaves them to
+/// the next flush on any handle.
+#[derive(Debug)]
+struct Owner {
+    id: usize,
+    pending: Arc<RwLock<Vec<Staged>>>,
+}
+
+impl Owner {
+    fn new(pending: Arc<RwLock<Vec<Staged>>>) -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            pending,
+        }
+    }
+
+    fn owns(&self, staged: &Staged) -> bool {
+        staged.owner == Some(self.id)
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let mut pending = self
+            .pending
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for staged in pending
+            .iter_mut()
+            .filter(|staged| staged.owner == Some(self.id))
+        {
+            staged.owner = None;
+        }
+    }
 }
 
 /// A backend that persists to a file using json encoding
@@ -132,8 +181,10 @@ pub struct FileStorage<Args, A: Adapter> {
     temp_path: Option<Arc<TempPath>>,
     /// In-memory view of all entries; index == job_id.
     entries: Arc<RwLock<Vec<RawTask>>>,
-    /// Staged mutations not yet flushed to disk.
-    pending: Arc<RwLock<Vec<PendingChange>>>,
+    /// Staged mutations not yet flushed to disk, in the order they were staged.
+    pending: Arc<RwLock<Vec<Staged>>>,
+    /// Marks the staged changes that this handle's flush writes and reports.
+    owner: Owner,
     waiters: Arc<Mutex<Vec<Weak<AtomicWaker>>>>,
     reader_waker: Arc<AtomicWaker>,
     /// Next job_id to yield from the `Stream` impl.
@@ -156,6 +207,7 @@ where
             temp_path: self.temp_path.clone(),
             entries: Arc::clone(&self.entries),
             pending: Arc::clone(&self.pending),
+            owner: Owner::new(Arc::clone(&self.pending)),
             waiters: Arc::clone(&self.waiters),
             reader_waker: Arc::new(AtomicWaker::new()),
             read_cursor: self.read_cursor,
@@ -240,13 +292,15 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
             Self::load_entries(&adapter, &guard)?
         };
 
+        let pending = Arc::default();
         Ok(Self {
             adapter,
             lock,
             path,
             temp_path: None,
             entries: Arc::new(RwLock::new(entries)),
-            pending: Default::default(),
+            owner: Owner::new(Arc::clone(&pending)),
+            pending,
             waiters: Default::default(),
             reader_waker: Arc::new(AtomicWaker::new()),
             read_cursor: 0,
@@ -301,7 +355,10 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
                 .map_err(FileStorageError::AdapterError)?;
 
             *entry = updated;
-            pending.push(PendingChange::RewriteLine { line_id, new_bytes });
+            pending.push(Staged {
+                owner: Some(self.owner.id),
+                change: PendingChange::RewriteLine { line_id, new_bytes },
+            });
         }
 
         if matches!(self.sync_policy, SyncPolicy::Instant) {
@@ -310,13 +367,23 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
         Ok(())
     }
 
-    /// Persist all pending changes under an exclusive file lock.
+    /// Write this handle's staged changes under an exclusive file lock and
+    /// report their outcome.
+    ///
+    /// Each handle, clones included, stages its own changes, and only its own
+    /// flush reports them. Writing this handle's changes can also write changes
+    /// that other handles staged: appends reach the file in the order they were
+    /// staged, and a result rewrite replaces the file with the whole in-memory
+    /// snapshot. Those changes then count as written for their handles too.
+    /// Every flush also writes changes left by dropped handles, after this
+    /// handle's own, and discards their outcome. A flush with nothing of its
+    /// own staged returns `Ok`.
     ///
     /// Waits while writers and flushes of this storage or its clones hold its
-    /// entry and pending-change locks, rather than failing. On failure, pending
-    /// changes remain available for another call. A partial append is
-    /// overwritten at its original offset when retried. This does not sync the
-    /// file or containing directory to durable media.
+    /// entry and pending-change locks, rather than failing. On failure, the
+    /// changes stay staged for another call. A partial append is overwritten at
+    /// its original offset when retried. This does not sync the file or
+    /// containing directory to durable media.
     pub fn flush(&mut self) -> Result<(), FileStorageError<A>> {
         // A push stages its task before flushing. Failing here on a clone's
         // short-lived lock would report an error for a staged task, and a retry
@@ -329,9 +396,35 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
             .pending
             .write()
             .map_err(|_| FileStorageError::WouldBlockLock)?;
-        if pending.is_empty() {
-            return Ok(());
+        let own = pending.iter().any(|staged| self.owner.owns(staged));
+        let result = if own {
+            self.write_staged(&raw_tasks, &mut pending, |staged| self.owner.owns(staged))
+        } else {
+            Ok(())
+        };
+        // Nobody can receive the outcome for a dropped handle's changes.
+        let _ = self.write_staged(&raw_tasks, &mut pending, |staged| staged.owner.is_none());
+        if own && result.is_ok() {
+            self.last_flush = std::time::Instant::now();
         }
+        result
+    }
+
+    /// Writes the staged changes that `selected` picks, with everything the
+    /// file must hold before them, and removes what was written from `pending`.
+    /// On failure, every change stays staged.
+    fn write_staged(
+        &self,
+        raw_tasks: &Vec<RawTask>,
+        pending: &mut Vec<Staged>,
+        selected: impl Fn(&Staged) -> bool,
+    ) -> Result<(), FileStorageError<A>> {
+        let Some(last) = pending.iter().rposition(&selected) else {
+            return Ok(());
+        };
+        let rewrite = pending.iter().any(|staged| {
+            selected(staged) && matches!(staged.change, PendingChange::RewriteLine { .. })
+        });
 
         let mut outer_guard = self.lock.write().map_err(|e| {
             FileStorageError::Io(std::io::Error::new(
@@ -343,17 +436,14 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
             .try_write()
             .map_err(|_| FileStorageError::WouldBlockLock)?;
 
-        // Partition: rewrites require a full-file atomic swap; appends do not.
-        let has_rewrites = pending
-            .iter()
-            .any(|c| matches!(c, PendingChange::RewriteLine { .. }));
-
-        if has_rewrites {
+        // Rewrites require a full-file atomic swap; appends do not.
+        if rewrite {
+            // The snapshot holds every staged change, so it writes them all.
             // Keep the batch until replacement succeeds; new mutations cannot
             // race the entries snapshot while these guards are held.
             let mut rewrites = HashMap::new();
-            for change in pending.iter() {
-                if let PendingChange::RewriteLine { line_id, new_bytes } = change {
+            for staged in pending.iter() {
+                if let PendingChange::RewriteLine { line_id, new_bytes } = &staged.change {
                     rewrites.insert(*line_id, new_bytes);
                 }
             }
@@ -362,7 +452,7 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
             let parent = self.path.parent().filter(|p| !p.as_os_str().is_empty());
             let mut tmp = NamedTempFile::new_in(parent.unwrap_or_else(|| Path::new(".")))?;
 
-            if let Some(headers) = self.adapter.header(&raw_tasks) {
+            if let Some(headers) = self.adapter.header(raw_tasks) {
                 tmp.write_all(&headers)?;
             }
             for (job_id, entry) in raw_tasks.iter().enumerate() {
@@ -386,10 +476,12 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
                 .map_err(|e| FileStorageError::Io(e.error))?;
             drop(guard);
             *outer_guard = FileLock::new(new_file);
+            pending.clear();
         } else {
-            // Appends only — fast path: seek to end and write.
-            for change in pending.iter_mut() {
-                if let PendingChange::Append { bytes, offset } = change {
+            // Appends only — fast path: seek to end and write. Appends keep the
+            // order they were staged in, so earlier ones are written first.
+            for staged in &mut pending[..=last] {
+                if let PendingChange::Append { bytes, offset } = &mut staged.change {
                     let position = if let Some(position) = *offset {
                         position
                     } else {
@@ -411,10 +503,13 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
                 }
             }
             guard.flush().map_err(FileStorageError::Io)?;
+            // Other handles' rewrites among these were not written.
+            let mut index = 0;
+            pending.retain(|staged| {
+                index += 1;
+                index > last + 1 || matches!(staged.change, PendingChange::RewriteLine { .. })
+            });
         }
-
-        pending.clear();
-        self.last_flush = std::time::Instant::now();
         Ok(())
     }
 
@@ -576,7 +671,9 @@ where
         _: &mut Context<'_>,
         _: &WorkerContext,
     ) -> Poll<Result<(), Self::Error>> {
-        self.flush()?;
+        // Staged changes belong to the handles that staged them, and each of
+        // those flushes its own. The worker's results were written by its
+        // acknowledgements, so shutdown leaves the file alone.
         Poll::Ready(Ok(()))
     }
 }
@@ -593,7 +690,11 @@ where
     type Config = PathBuf;
     type Layer = AcknowledgeLayer<Self>;
     fn middleware(&mut self, _: &mut WorkerContext) -> Self::Layer {
-        AcknowledgeLayer::new(self.clone())
+        // The acknowledgements are the only handle with the worker's results,
+        // so they write each result when it is stored, whatever the policy.
+        let mut acknowledgements = self.clone();
+        acknowledgements.sync_policy = SyncPolicy::Instant;
+        AcknowledgeLayer::new(acknowledgements)
     }
 
     fn config(&self) -> &Self::Config {
@@ -1737,6 +1838,44 @@ mod tests {
     }
 
     const ITEMS: u32 = 100;
+
+    #[tokio::test]
+    async fn worker_results_are_written_under_every_sync_policy() {
+        async fn task(value: u32, worker: WorkerContext) -> u32 {
+            worker.stop().unwrap();
+            value + 1
+        }
+
+        for policy in [
+            SyncPolicy::Instant,
+            SyncPolicy::Periodic(Duration::from_secs(3600)),
+            SyncPolicy::Manual,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("tasks.json");
+            let mut store = JsonStorage::<u32>::new(&path).unwrap();
+            store.sync_policy = policy.clone();
+            store.push(1).await.unwrap();
+            store.flush().unwrap();
+
+            let worker = WorkerBuilder::new("policy-worker")
+                .backend(store.clone())
+                .build(task);
+            worker.run().await.unwrap();
+
+            let records: Vec<Value> = std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(records.len(), 1, "{policy:?}");
+            assert_eq!(
+                records[0]["result"],
+                serde_json::json!({"Ok": 2}),
+                "{policy:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn json_worker() {
