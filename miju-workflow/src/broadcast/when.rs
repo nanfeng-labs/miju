@@ -1,5 +1,6 @@
 use std::{
     fmt, mem,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     task::{Context, Poll},
 };
 
@@ -53,7 +54,9 @@ impl<P, S> When<P, S> {
     /// ready service is replaced with a clone of itself, which releases any
     /// capacity it reserved in `poll_ready`, such as a concurrency-limit
     /// permit. This is why the service must be `Clone`, and why its clones must
-    /// not share a reservation, as is the case for Tower's own services.
+    /// not share a reservation, as is the case for Tower's own services. If the
+    /// predicate panics, the reservation is released the same way and the
+    /// panic continues to the caller, for example to a panic-catching layer.
     #[must_use]
     pub fn new(predicate: P, service: S) -> Self {
         Self {
@@ -80,20 +83,34 @@ where
     }
 
     fn call(&mut self, task: Task<Args>) -> Self::Future {
-        if (self.predicate)(&task.args) {
+        let accepted = match catch_unwind(AssertUnwindSafe(|| (self.predicate)(&task.args))) {
+            Ok(accepted) => accepted,
+            Err(panic) => {
+                // The inner service will not be called, so release what it
+                // reserved before the panic reaches the caller's catcher.
+                release(&mut self.inner);
+                resume_unwind(panic);
+            }
+        };
+        if accepted {
             Either::Right(
                 self.inner
                     .call(task)
                     .map_ok(Decision::Handled as fn(S::Response) -> Self::Response),
             )
         } else {
-            // Dropping the ready service releases what it reserved in
-            // `poll_ready`; the clone is polled ready before the next call.
-            let unready = self.inner.clone();
-            drop(mem::replace(&mut self.inner, unready));
+            release(&mut self.inner);
             Either::Left(ready(Ok(Decision::Skipped)))
         }
     }
+}
+
+/// Replaces a ready service with a clone of itself. Dropping the ready one
+/// releases what it reserved in `poll_ready`; the clone is polled ready before
+/// the next call.
+fn release<S: Clone>(service: &mut S) {
+    let unready = service.clone();
+    drop(mem::replace(service, unready));
 }
 
 impl<P, S: fmt::Debug> fmt::Debug for When<P, S> {

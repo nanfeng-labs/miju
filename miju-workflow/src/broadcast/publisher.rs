@@ -130,13 +130,15 @@ where
             let task = TaskBuilder::new(compact.clone())
                 .task_id(task_id.clone())
                 .build();
-            // Each send uses its own clone, dropped when the send ends, panics
-            // or is cancelled, so the backend releases whatever it held.
-            let backend = member.backend.clone();
             // `handed_over` records how far the send got if it panics.
             let mut handed_over = false;
+            let template = &member.backend;
             let sent = AssertUnwindSafe(async {
-                let mut backend = backend;
+                // Each send uses its own clone, dropped when the send ends,
+                // panics or is cancelled, so the backend releases whatever it
+                // held. Cloning is part of the send, so a panic there is
+                // contained like any other.
+                let mut backend = template.clone();
                 poll_fn(|cx| backend.poll_ready_unpin(cx))
                     .await
                     .map_err(|error| (FailureKind::NotSent, error.into()))?;

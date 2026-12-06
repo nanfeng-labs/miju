@@ -747,6 +747,73 @@ async fn a_skipped_task_releases_capacity_the_handler_reserved() {
     );
 }
 
+#[tokio::test]
+async fn a_predicate_panic_releases_capacity_the_handler_reserved() {
+    // Both handlers share one concurrency permit.
+    let permit = GlobalConcurrencyLimitLayer::new(1);
+    let handler =
+        tower::service_fn(|task: Task<u32>| async move { Ok::<_, BoxDynError>(task.args) });
+    let mut panicking = miju::layers::catch_panic::CatchPanicLayer::new().layer(When::new(
+        |_: &u32| -> bool { panic!("predicate panicked") },
+        permit.layer(handler),
+    ));
+    let mut accepting = When::new(|_: &u32| true, permit.layer(handler));
+
+    let caught = panicking.ready().await.unwrap().call(Task::new(1)).await;
+    let error = caught.expect_err("the panic reaches the catcher");
+    assert!(
+        format!("{error:?}").contains("predicate panicked"),
+        "{error:?}"
+    );
+    // `panicking` stays alive, so only the panic path can release the permit.
+    let ready = tokio::time::timeout(DEADLINE, accepting.ready())
+        .await
+        .expect("the predicate panic left the permit reserved")
+        .unwrap();
+    assert_eq!(
+        ready.call(Task::new(2)).await.unwrap(),
+        Decision::Handled(2)
+    );
+    drop(panicking);
+}
+
+#[tokio::test]
+async fn a_panic_cloning_a_subscriber_handle_is_contained_to_that_subscriber() {
+    let broken = TurnSink::new(Mode::Accept);
+    let healthy = TurnSink::new(Mode::Accept);
+    let broadcast = BroadcastFlow::<u32>::new("orders")
+        .subscriber("broken")
+        .subscriber("healthy")
+        .build_with(|name| {
+            if name == "broken" {
+                broken.clone()
+            } else {
+                healthy.clone()
+            }
+        })
+        .unwrap();
+    let mut publisher = broadcast.publisher();
+    broken.panic_on_clone.store(true, Ordering::SeqCst);
+
+    let first = publisher.publish(1).await.unwrap();
+    assert_eq!(kinds(&first), [FailureKind::NotSent]);
+    assert!(
+        first.failures[0]
+            .error
+            .to_string()
+            .contains("clone panicked"),
+        "{}",
+        first.failures[0].error
+    );
+    let second = publisher.publish(2).await.unwrap();
+    assert_eq!(kinds(&second), [FailureKind::Disabled]);
+    for receipt in [&first, &second] {
+        assert_eq!(receipt.deliveries.len(), 1);
+        assert_eq!(receipt.deliveries[0].subscriber, "healthy");
+    }
+    assert_eq!(healthy.inner.sent.lock().unwrap().len(), 2);
+}
+
 fn kinds(receipt: &PublishReceipt) -> Vec<FailureKind> {
     receipt
         .failures
@@ -867,13 +934,16 @@ impl<A> BackendConfig for RecordingSink<A> {
 
 /// A [`RecordingSink`] whose clones take turns, like sink handles that each
 /// report only their own flush: a handle takes the turn when it becomes ready
-/// and keeps it until its flush completes or the handle is dropped.
+/// and keeps it until its flush completes or the handle is dropped. Cloning can
+/// be made to panic.
 struct TurnSink<A> {
     inner: RecordingSink<A>,
     turn: Arc<AtomicBool>,
     holds: bool,
     /// While set, flushes stay pending.
     stall_flush: Arc<AtomicBool>,
+    /// While set, cloning panics.
+    panic_on_clone: Arc<AtomicBool>,
 }
 
 impl<A> TurnSink<A> {
@@ -883,6 +953,7 @@ impl<A> TurnSink<A> {
             turn: Arc::default(),
             holds: false,
             stall_flush: Arc::default(),
+            panic_on_clone: Arc::default(),
         }
     }
 
@@ -895,11 +966,16 @@ impl<A> TurnSink<A> {
 
 impl<A: Clone> Clone for TurnSink<A> {
     fn clone(&self) -> Self {
+        assert!(
+            !self.panic_on_clone.load(Ordering::SeqCst),
+            "clone panicked"
+        );
         Self {
             inner: self.inner.clone(),
             turn: self.turn.clone(),
             holds: false,
             stall_flush: self.stall_flush.clone(),
+            panic_on_clone: self.panic_on_clone.clone(),
         }
     }
 }
