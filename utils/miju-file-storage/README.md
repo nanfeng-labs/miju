@@ -160,7 +160,10 @@ write changes that other handles staged: appends reach the file in the order
 they were staged, and a rewrite writes the whole snapshot. Those changes then
 count as written, and their handles' next flush returns `Ok`. Every flush also
 writes changes left by dropped clones, after its own, and discards their
-outcome.
+outcome. A task submitted with the idempotency key of a task that is still
+staged is not staged again: the submitting handle's flush writes that staged
+task and reports its outcome, so `Ok` means a record with the key is in the
+file.
 
 A worker's shutdown does not flush. Its acknowledgement handle writes each
 result when it stores it, whatever the sync policy, and reports a failed write

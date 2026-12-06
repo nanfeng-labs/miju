@@ -91,12 +91,18 @@ enum PendingChange {
     },
 }
 
-/// A change waiting to be written, and the handle whose flush reports it.
+/// A change waiting to be written, and the handles whose flush reports it.
 #[derive(Debug)]
 struct Staged {
     /// The [`Owner`] id of the handle that staged it, or `None` once that
     /// handle is dropped.
     owner: Option<usize>,
+    /// Handles that submitted a task with the same idempotency key while this
+    /// append was staged. Their submission was not staged again, so their flush
+    /// writes and reports this append instead.
+    duplicates: Vec<usize>,
+    /// The idempotency key of an appended task.
+    idempotency_key: Option<String>,
     change: PendingChange,
 }
 
@@ -118,7 +124,7 @@ impl Owner {
     }
 
     fn owns(&self, staged: &Staged) -> bool {
-        staged.owner == Some(self.id)
+        staged.owner == Some(self.id) || staged.duplicates.contains(&self.id)
     }
 }
 
@@ -128,11 +134,11 @@ impl Drop for Owner {
             .pending
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for staged in pending
-            .iter_mut()
-            .filter(|staged| staged.owner == Some(self.id))
-        {
-            staged.owner = None;
+        for staged in pending.iter_mut() {
+            if staged.owner == Some(self.id) {
+                staged.owner = None;
+            }
+            staged.duplicates.retain(|id| *id != self.id);
         }
     }
 }
@@ -357,6 +363,8 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
             *entry = updated;
             pending.push(Staged {
                 owner: Some(self.owner.id),
+                duplicates: Vec::new(),
+                idempotency_key: None,
                 change: PendingChange::RewriteLine { line_id, new_bytes },
             });
         }
@@ -378,6 +386,10 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
     /// Every flush also writes changes left by dropped handles, after this
     /// handle's own, and discards their outcome. A flush with nothing of its
     /// own staged returns `Ok`.
+    ///
+    /// A task sent with the idempotency key of a task that is still staged is
+    /// not staged again. The staged task then counts as this handle's own too,
+    /// so this handle's flush writes it and reports its outcome.
     ///
     /// Waits while writers and flushes of this storage or its clones hold its
     /// entry and pending-change locks, rather than failing. On failure, the

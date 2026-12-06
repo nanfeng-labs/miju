@@ -168,3 +168,65 @@ async fn appends_reach_the_file_in_the_order_they_were_staged() {
         [TaskId::from_string("first"), TaskId::from_string("second")]
     );
 }
+
+fn keyed(value: u32, key: &str) -> miju_core::task::Task<u32> {
+    TaskBuilder::new(value).idempotency_key(key).build()
+}
+
+fn written_keys(path: &Path) -> Vec<Value> {
+    records(path)
+        .into_iter()
+        .map(|record| record["idempotency_key"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_retry_with_the_key_of_a_failed_push_writes_the_task() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tasks.json");
+    let storage = JsonStorage::<u32>::new(&path).unwrap();
+    let mut first = storage.clone();
+    first.push(1).await.unwrap();
+    let saved = block_rewrites(&path);
+    assert!(first.set_result(0, json!({"Ok": 2})).is_err());
+    // The failed rewrite is the first handle's, so its push fails too and the
+    // append stays staged.
+    assert!(first.push_task(keyed(7, "order-7")).await.is_err());
+    restore(&path, &saved);
+
+    let mut retry = storage.clone();
+    retry.push_task(keyed(7, "order-7")).await.unwrap();
+    drop((first, retry, storage));
+
+    assert!(
+        written_keys(&path).contains(&json!("order-7")),
+        "the retry returned Ok, so its task is in the file: {:?}",
+        records(&path)
+    );
+}
+
+#[tokio::test]
+async fn a_push_with_the_key_of_another_handles_staged_task_writes_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tasks.json");
+    let storage = JsonStorage::<u32>::new(&path).unwrap();
+    let mut first = storage.clone();
+    first
+        .feed(
+            TaskBuilder::new(Value::from(7))
+                .idempotency_key("order-7")
+                .build(),
+        )
+        .await
+        .unwrap();
+
+    let mut second = storage.clone();
+    second.push_task(keyed(7, "order-7")).await.unwrap();
+    drop((first, second, storage));
+
+    assert_eq!(
+        written_keys(&path),
+        [json!("order-7")],
+        "the push returned Ok, so the task is in the file once"
+    );
+}
