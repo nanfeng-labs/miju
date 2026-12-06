@@ -194,7 +194,8 @@ async fn main() -> Result<(), BoxDynError> {
 `layers::TimeoutLayer` 提供超时层。限流层在 `poll_ready` 中预留名额，并在 Worker 等待下一个任务时一直持有，
 因此不要把同一个 `GlobalConcurrencyLimitLayer` 应用到多个 Worker。需要跨 Worker 限制任务数时，
 通过 `WorkerBuilder::share_capacity` 给每个 Worker 同一个 `SharedCapacity`：Worker 只在准备领取任务时取得名额，
-后端暂无任务时立即归还。
+后端暂无任务时立即归还。名额跟随任务的服务 Future，直到该 Future 完成或被丢弃。
+位于 `parallelize` 外层的超时或停止 Worker 会丢弃该 Future，而派生的处理器仍继续运行，此时名额不再覆盖该处理器。
 
 ## 重试
 

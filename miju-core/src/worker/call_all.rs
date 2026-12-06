@@ -7,6 +7,7 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
+    sync::atomic::Ordering,
     task::{Context, Poll},
 };
 use tower_service::Service;
@@ -74,6 +75,13 @@ pub enum CallAllError<PollError, ServiceError> {
     /// Error originating from the service
     #[error("Service error: {0}")]
     ServiceError(ServiceError),
+}
+
+/// Leaves the capacity wait queue, if the worker shares capacity.
+fn stop_waiting(capacity: &mut Option<CapacitySlot>) {
+    if let Some(capacity) = capacity.as_mut() {
+        capacity.stop_waiting();
+    }
 }
 
 /// A task's future together with the shared-capacity slot it was started with.
@@ -191,6 +199,10 @@ where
         loop {
             // First, see if we have any responses to yield
             if let Poll::Ready(Some(result)) = this.queue.poll(cx) {
+                // The semaphore gives a released slot to a queued wait even if
+                // nobody polls it, and the caller may not poll again soon. The
+                // slot this task just released must go to another worker.
+                stop_waiting(this.capacity);
                 return Poll::Ready(Some(result.map_err(CallAllError::ServiceError).map(Some)));
             }
 
@@ -246,6 +258,7 @@ where
                 }
                 Poll::Ready(Err(e)) => {
                     *this.eof = true;
+                    stop_waiting(this.capacity);
                     return Poll::Ready(Some(Err(CallAllError::PollError(e))));
                 }
                 Poll::Ready(Ok(())) => {}
@@ -262,14 +275,21 @@ where
                 }
                 Poll::Ready(Err(e)) => {
                     *this.eof = true;
+                    stop_waiting(this.capacity);
                     return Poll::Ready(Some(Err(CallAllError::ServiceError(e))));
                 }
                 Poll::Ready(Ok(())) => {}
             }
 
-            // 3. A shared-capacity slot, still without holding a task.
+            // 3. A shared-capacity slot, still without holding a task. The
+            // middleware reported the worker ready, but it cannot dispatch
+            // until it has a slot, so readiness follows the slot.
             if let Some(capacity) = this.capacity.as_mut() {
-                ready!(capacity.poll_take(cx));
+                let taken = capacity.poll_take(cx);
+                this.worker
+                    .is_ready
+                    .store(taken.is_ready(), Ordering::SeqCst);
+                ready!(taken);
             }
 
             // 4. backend.poll — only now pull a task, having confirmed the

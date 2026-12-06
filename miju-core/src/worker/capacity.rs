@@ -17,8 +17,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 ///
 /// Pass it to each worker with
 /// [`WorkerBuilder::share_capacity`](crate::worker::builder::WorkerBuilder::share_capacity).
-/// A worker takes one slot before it fetches a task and returns it when that
-/// task finishes, so the workers together run at most `slots` tasks.
+/// A worker takes one slot before it fetches a task and keeps it with that
+/// task's service future, the future the worker polls for the task's result.
+/// The slot returns when that future completes or is dropped, so the workers
+/// together hold at most `slots` task futures.
 ///
 /// A worker takes a slot only once its own middleware is ready, and gives it
 /// back at once when its backend has no task. A worker that is idle, paused,
@@ -26,6 +28,15 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// a task from its queue while it waits for one. A durable backend can still
 /// be fetching when it reports no task; tasks that such a fetch returns wait
 /// until the worker gets a slot again.
+///
+/// The slot follows that future, not work the future hands off. Middleware
+/// that drops the future early returns the slot early. For example, a timeout
+/// outside `parallelize` drops the future that waits for the spawned handler:
+/// the slot returns while the handler keeps running on the executor, so more
+/// handlers than slots can run. Dropping or cancelling a worker drops its
+/// in-flight futures and returns their slots in the same way, even if their
+/// spawned handlers continue. To bound the handlers themselves, keep them
+/// inside the future the worker holds rather than detaching them.
 ///
 /// Clones share the same slots.
 ///
@@ -71,7 +82,8 @@ impl fmt::Debug for SharedCapacity {
 /// A slot taken from [`SharedCapacity`], returned when dropped.
 pub(crate) type Slot = OwnedSemaphorePermit;
 
-type Waiting = Pin<Box<dyn Future<Output = Slot> + Send>>;
+// `Sync` keeps worker streams `Sync`, as they are without shared capacity.
+type Waiting = Pin<Box<dyn Future<Output = Slot> + Send + Sync>>;
 
 /// One worker's use of a [`SharedCapacity`].
 pub(crate) struct CapacitySlot {

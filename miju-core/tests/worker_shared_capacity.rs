@@ -403,3 +403,115 @@ async fn busy_worker_leaves_queued_task_to_an_idle_peer() {
     stop(&first_ctx, first).await;
     stop(&second_ctx, second).await;
 }
+
+/// Polls `events` until it yields `Success`, failing after [`DEADLINE`].
+async fn next_success<S>(events: &mut S)
+where
+    S: futures_util::Stream<Item = Result<miju_core::worker::event::Event, WorkerError>> + Unpin,
+{
+    use futures_util::StreamExt;
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            match events.next().await {
+                Some(Ok(miju_core::worker::event::Event::Success(_))) => return,
+                Some(Ok(_)) => {}
+                other => panic!("the worker ended before a Success: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the worker yields Success");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn yielding_a_result_leaves_the_released_slot_to_a_peer() {
+    use futures_util::StreamExt;
+    let capacity = SharedCapacity::new(1);
+    let (probe, mut starts, release) = Probe::new();
+
+    let (queue_a, sink_a) = memory_queue();
+    let ctx_a = WorkerContext::new("a");
+    let a = WorkerBuilder::new(&ctx_a)
+        .backend(queue_a)
+        .share_capacity(&capacity)
+        .build(probe.handler("a", true));
+    sink_a.unbounded_send(task(1)).unwrap();
+    let mut a_events = Box::pin(a.stream());
+    // Drive A until its task holds the slot and A waits for another one.
+    let started = tokio::time::timeout(DEADLINE, async {
+        loop {
+            tokio::select! {
+                start = starts.recv() => return start,
+                _ = a_events.next() => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(started, Some(("a", 1)));
+    assert!(
+        tokio::time::timeout(SETTLE, a_events.next()).await.is_err(),
+        "A waits for a slot"
+    );
+
+    let (queue_b, sink_b) = memory_queue();
+    let ctx_b = WorkerContext::new("b");
+    let b = WorkerBuilder::new(&ctx_b)
+        .backend(queue_b)
+        .share_capacity(&capacity)
+        .build(probe.handler("b", false));
+    sink_b.unbounded_send(task(2)).unwrap();
+    let b = tokio::spawn(b.run());
+    tokio::time::sleep(SETTLE).await;
+
+    // A's task finishes and releases the slot. A's consumer reads the result
+    // and then stops polling A, for example to wait for B.
+    release.send(true).unwrap();
+    next_success(&mut a_events).await;
+    assert_eq!(ctx_a.task_count(), 0);
+    assert_eq!(
+        next_start(&mut starts).await,
+        Some(("b", 2)),
+        "B gets the slot A's finished task released"
+    );
+    stop(&ctx_b, b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_waiting_for_capacity_is_not_ready() {
+    let capacity = SharedCapacity::new(1);
+    let (probe, mut starts, release) = Probe::new();
+
+    let (busy_queue, busy_sink) = memory_queue();
+    let busy_ctx = WorkerContext::new("busy");
+    let busy = WorkerBuilder::new(&busy_ctx)
+        .backend(busy_queue)
+        .share_capacity(&capacity)
+        .build(probe.handler("busy", true));
+    let busy = tokio::spawn(busy.run());
+    busy_sink.unbounded_send(task(1)).unwrap();
+    assert_eq!(next_start(&mut starts).await, Some(("busy", 1)));
+
+    let (queue, sink) = memory_queue();
+    let ctx = WorkerContext::new("waiting");
+    let waiting = WorkerBuilder::new(&ctx)
+        .backend(queue)
+        .share_capacity(&capacity)
+        .build(probe.handler("waiting", false));
+    sink.unbounded_send(task(2)).unwrap();
+    let waiting = tokio::spawn(waiting.run());
+    tokio::time::sleep(SETTLE).await;
+    assert!(ctx.is_running());
+    assert!(!ctx.is_ready(), "the worker cannot dispatch without a slot");
+
+    release.send(true).unwrap();
+    assert_eq!(next_start(&mut starts).await, Some(("waiting", 2)));
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        ctx.is_ready(),
+        "the worker is ready again once it can dispatch"
+    );
+
+    stop(&ctx, waiting).await;
+    stop(&busy_ctx, busy).await;
+}

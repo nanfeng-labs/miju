@@ -187,8 +187,12 @@ where
     /// [`SharedCapacity`].
     ///
     /// The worker takes a slot only after its own middleware is ready and
-    /// before it fetches a task, keeps it until that task finishes, and returns
-    /// it at once when its backend has no task.
+    /// before it fetches a task, keeps it with that task's service future until
+    /// the future completes or is dropped, and returns it at once when its
+    /// backend has no task. While it waits for a slot,
+    /// [`WorkerContext::is_ready`](crate::worker::context::WorkerContext::is_ready)
+    /// reports `false`. See [`SharedCapacity`] for what timeouts and
+    /// cancellation mean for work a task spawns.
     ///
     /// # Example
     ///
