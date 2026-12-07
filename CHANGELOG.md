@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- feat(workflow): add broadcast workflow with per-worker decisions ([#148](https://github.com/nanfeng-labs/miju/pull/148))
 - fix(file-storage): report each handle's own staged changes ([#159](https://github.com/nanfeng-labs/miju/pull/159))
 - feat(core): share worker capacity without holding it while idle ([#160](https://github.com/nanfeng-labs/miju/pull/160))
 - fix(core): leave CustomBackend's sink to producers on worker shutdown ([#161](https://github.com/nanfeng-labs/miju/pull/161))
