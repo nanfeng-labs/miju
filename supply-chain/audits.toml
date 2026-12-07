@@ -121,6 +121,12 @@ criteria = "safe-to-deploy"
 delta = "0.49.5 -> 0.49.6"
 notes = "Reviewed the checksum-verified crates.io package delta. Runtime Rust sources, dependency requirements, features and the Rust requirement are unchanged."
 
+[[audits.serde_json]]
+who = "Claude (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "1.0.154 -> 1.0.157"
+notes = "Reviewed the checksum-verified crates.io package delta. RawValue construction from strings now parses the input as one JSON value without surrounding whitespace and rejects nested RawValue tokens, fixing RUSTSEC-2026-0649 and RUSTSEC-2026-0650; that code sits behind the raw_value feature, which this workspace does not enable. Value Display buffers whole serializer writes before the existing from_utf8_unchecked conversion, and map-key booleans are peeked before being consumed. The build script writes a generated private module to OUT_DIR. Dependencies are unchanged, with no other I/O or new unsafe code."
+
 [[audits.sketches-ddsketch]]
 who = "Claude (AI-assisted review)"
 criteria = "safe-to-deploy"
