@@ -63,8 +63,8 @@ pub mod prelude {
             ack::*, circuit_breaker::*, event_listener::*, long_running::*, parallelize::*,
         },
         worker::{
-            Worker, context::WorkerContext, event::Event, lifecycle::*, service::IntoWorkerService,
-            service::WorkerService,
+            Worker, capacity::SharedCapacity, context::WorkerContext, event::Event, lifecycle::*,
+            service::IntoWorkerService, service::WorkerService,
         },
     };
 }

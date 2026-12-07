@@ -82,7 +82,8 @@ use crate::{
     monitor::shutdown::Shutdown,
     task::data::Data,
     worker::{
-        Worker, context::WorkerContext, event::EventHandlerBuilder, service::IntoWorkerService,
+        Worker, capacity::SharedCapacity, context::WorkerContext, event::EventHandlerBuilder,
+        service::IntoWorkerService,
     },
 };
 
@@ -94,6 +95,7 @@ pub struct WorkerBuilder<Args, Source, Middleware> {
     pub(crate) source: Source,
     pub(crate) event_handler: EventHandlerBuilder,
     pub(crate) shutdown: Option<Shutdown>,
+    pub(crate) capacity: Option<SharedCapacity>,
 }
 
 impl<Args, Source, Middleware> std::fmt::Debug for WorkerBuilder<Args, Source, Middleware> {
@@ -117,6 +119,7 @@ impl WorkerBuilder<(), (), Identity> {
             context: name.into(),
             event_handler: EventHandlerBuilder::default(),
             shutdown: None,
+            capacity: None,
         }
     }
 }
@@ -134,6 +137,7 @@ impl WorkerBuilder<(), (), Identity> {
             context: self.context,
             shutdown: self.shutdown,
             event_handler: self.event_handler,
+            capacity: self.capacity,
         }
     }
 }
@@ -157,9 +161,16 @@ where
             source: self.source,
             shutdown: self.shutdown,
             event_handler: self.event_handler,
+            capacity: self.capacity,
         }
     }
     /// Allows adding middleware to the layer stack
+    ///
+    /// Readiness that a layer reserves in `poll_ready`, such as a permit of
+    /// tower's `GlobalConcurrencyLimitLayer`, stays reserved while the worker
+    /// waits for its next task. Do not apply one such layer to several workers;
+    /// give them a [`SharedCapacity`] with
+    /// [`share_capacity`](Self::share_capacity) instead.
     pub fn layer<U>(self, layer: U) -> WorkerBuilder<Args, B, Stack<U, M>> {
         WorkerBuilder {
             request: self.request,
@@ -168,7 +179,47 @@ where
             context: self.context,
             shutdown: self.shutdown,
             event_handler: self.event_handler,
+            capacity: self.capacity,
         }
+    }
+
+    /// Shares task capacity with every other worker given the same
+    /// [`SharedCapacity`].
+    ///
+    /// The worker takes a slot only after its own middleware is ready and
+    /// before it fetches a task, keeps it with that task's service future until
+    /// the future completes or is dropped, and returns it at once when its
+    /// backend has no task. While it waits for a slot,
+    /// [`WorkerContext::is_ready`](crate::worker::context::WorkerContext::is_ready)
+    /// reports `false`. See [`SharedCapacity`] for what timeouts and
+    /// cancellation mean for work a task spawns.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// # use miju_core::backend::memory::MemoryStorage;
+    /// # use miju_core::error::WorkerError;
+    /// # use miju_core::worker::{builder::WorkerBuilder, capacity::SharedCapacity};
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), WorkerError> {
+    /// // At most two tasks run at a time across both queues.
+    /// let capacity = SharedCapacity::new(2);
+    /// let emails = WorkerBuilder::new("emails")
+    ///     .backend(MemoryStorage::<u32>::new())
+    ///     .share_capacity(&capacity)
+    ///     .build(|_: u32| async {});
+    /// let reports = WorkerBuilder::new("reports")
+    ///     .backend(MemoryStorage::<u32>::new())
+    ///     .share_capacity(&capacity)
+    ///     .build(|_: u32| async {});
+    /// tokio::try_join!(emails.run(), reports.run())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn share_capacity(mut self, capacity: &SharedCapacity) -> Self {
+        self.capacity = Some(capacity.clone());
+        self
     }
 
     /// Adds data to the context
@@ -182,6 +233,7 @@ where
             context: self.context,
             shutdown: self.shutdown,
             event_handler: self.event_handler,
+            capacity: self.capacity,
         }
     }
 
@@ -203,6 +255,7 @@ where
             context: self.context,
             shutdown: self.shutdown,
             event_handler: self.event_handler,
+            capacity: self.capacity,
         }
     }
 }
@@ -229,6 +282,7 @@ impl<Args, B, M> WorkerBuilder<Args, B, M> {
                 debug!("[>] {_e}");
             }));
         worker.shutdown = self.shutdown;
+        worker.capacity = self.capacity;
         worker
     }
 }
