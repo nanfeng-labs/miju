@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- deps(deps): bump metrics from 0.24.6 to 0.25.1 ([#163](https://github.com/nanfeng-labs/miju/pull/163))
 - feat(workflow): add broadcast workflow with per-worker decisions ([#148](https://github.com/nanfeng-labs/miju/pull/148))
 - fix(file-storage): report each handle's own staged changes ([#159](https://github.com/nanfeng-labs/miju/pull/159))
 - feat(core): share worker capacity without holding it while idle ([#160](https://github.com/nanfeng-labs/miju/pull/160))
