@@ -101,6 +101,13 @@
 //! reading from a channel that the sink writes to. Returning `Pending` without
 //! arranging such a wake-up leaves the worker waiting indefinitely.
 //!
+//! ## Sink and worker shutdown
+//!
+//! The sink belongs to whoever sends through the backend. A stopping worker
+//! neither flushes nor closes it, so each producer flushes or closes its own
+//! sends. [`SinkExt::send`] and [`TaskSink::push`](crate::backend::TaskSink::push)
+//! flush before returning.
+//!
 //! ## Features
 //!
 //! - **Custom Fetcher**: Define how jobs are fetched from your storage.
@@ -394,12 +401,14 @@ where
 
     fn poll_close(
         &mut self,
-        cx: &mut Context<'_>,
+        _: &mut Context<'_>,
         _: &WorkerContext,
     ) -> Poll<Result<(), Self::Error>> {
-        self.current_sink
-            .poll_close_unpin(cx)
-            .map_err(|e| CustomBackendError::Inner(e.into()))
+        // The sink belongs to the producers that send through this backend,
+        // for example `Shared` clones of it. Closing or flushing it would take
+        // the result of their pending writes and end the queue for them. Each
+        // producer flushes its own tasks, so shutdown leaves the sink alone.
+        Poll::Ready(Ok(()))
     }
 }
 
