@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - fix(file-storage): report each handle's own staged changes ([#159](https://github.com/nanfeng-labs/miju/pull/159))
+- fix(core): leave CustomBackend's sink to producers on worker shutdown ([#161](https://github.com/nanfeng-labs/miju/pull/161))
 - deps: update pin-project-lite to 0.2.19 ([#158](https://github.com/nanfeng-labs/miju/pull/158))
 - deps(deps): bump pin-project from 1.1.13 to 1.2.0 ([#155](https://github.com/nanfeng-labs/miju/pull/155))
 - deps(deps): bump rand from 0.10.3 to 0.10.4 ([#154](https://github.com/nanfeng-labs/miju/pull/154))
