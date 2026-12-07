@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(deps): update serde\_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 ([#164](https://github.com/nanfeng-labs/miju/pull/164))
 - feat(workflow): add broadcast workflow with per-worker decisions ([#148](https://github.com/nanfeng-labs/miju/pull/148))
 - fix(file-storage): report each handle's own staged changes ([#159](https://github.com/nanfeng-labs/miju/pull/159))
 - feat(core): share worker capacity without holding it while idle ([#160](https://github.com/nanfeng-labs/miju/pull/160))
