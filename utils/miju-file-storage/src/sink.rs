@@ -11,7 +11,7 @@ use miju_core::task::{
 use serde_json::Value;
 
 use crate::{
-    Adapter, FileStorage, PendingChange, SyncPolicy, error::FileStorageError, util::RawTask,
+    Adapter, FileStorage, PendingChange, Staged, SyncPolicy, error::FileStorageError, util::RawTask,
 };
 
 impl<A: Adapter + Unpin, Args: Unpin> Sink<Task<Value>> for FileStorage<Args, A> {
@@ -42,18 +42,28 @@ impl<A: Adapter + Unpin, Args: Unpin> Sink<Task<Value>> for FileStorage<Args, A>
             .entries
             .try_write()
             .map_err(|_| FileStorageError::WouldBlockLock)?;
+        let mut pending = this
+            .pending
+            .try_write()
+            .map_err(|_| FileStorageError::WouldBlockLock)?;
         // Enforce idempotency
         if entry.idempotency_key.is_some()
             && entries
                 .iter()
                 .any(|t| t.idempotency_key == entry.idempotency_key)
         {
+            // If the task with this key is still staged, this handle's flush
+            // writes it, so a successful flush means the task is in the file.
+            if let Some(staged) = pending
+                .iter_mut()
+                .find(|staged| staged.idempotency_key == entry.idempotency_key)
+            {
+                if !this.owner.owns(staged) {
+                    staged.duplicates.push(this.owner.id);
+                }
+            }
             return Ok(());
         }
-        let mut pending = this
-            .pending
-            .try_write()
-            .map_err(|_| FileStorageError::WouldBlockLock)?;
         let line = A::from_entry(&entry).map_err(FileStorageError::AdapterError)?;
         let bytes = this
             .adapter
@@ -65,10 +75,16 @@ impl<A: Adapter + Unpin, Args: Unpin> Sink<Task<Value>> for FileStorage<Args, A>
                 .lock()
                 .map_err(|_| FileStorageError::WouldBlockLock)?,
         );
+        let idempotency_key = entry.idempotency_key.clone();
         entries.push(entry);
-        pending.push(PendingChange::Append {
-            bytes,
-            offset: None,
+        pending.push(Staged {
+            owner: Some(this.owner.id),
+            duplicates: Vec::new(),
+            idempotency_key,
+            change: PendingChange::Append {
+                bytes,
+                offset: None,
+            },
         });
         drop(pending);
         drop(entries);
