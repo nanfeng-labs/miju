@@ -16,6 +16,13 @@ updates:
     labels:
       - "dependencies"
       - "rust"
+    groups:
+      # metrics 0.x minor releases are semver-incompatible, so the facade and
+      # the Prometheus exporter must be bumped together.
+      metrics:
+        patterns:
+          - "metrics"
+          - "metrics-*"
 
   # Enable version updates for GitHub Actions
   - package-ecosystem: "github-actions"
