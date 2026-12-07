@@ -13,6 +13,24 @@ criteria = "safe-to-deploy"
 delta = "1.2.2 -> 1.2.3"
 notes = "Reviewed the checksum-verified crates.io package delta. Serializer::for_suffix clamps a start position beyond the target length, avoiding a panic before initialization. The percent-encoding minimum advances to the already resolved 2.3.2. No new dependencies, unsafe code, or I/O."
 
+[[audits.metrics]]
+who = "Claude (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "0.24.6 -> 0.25.1"
+notes = "Reviewed the checksum-verified crates.io package delta. Label storage moves to LabelSet, which shares owned, static or composed label sets; key equality and hashing compare labels independently of order. The two new unsafe blocks in cow.rs restore the original reference only for borrowed values and rebuild an Arc from shared values under ManuallyDrop, keeping the strong count balanced. Rust 1.85 is now required. Runtime dependencies are unchanged, with no build script or I/O."
+
+[[audits.metrics-exporter-prometheus]]
+who = "Claude (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "0.18.3 -> 0.19.0"
+notes = "Reviewed the checksum-verified crates.io package delta. Repeated metric descriptions are kept in a pending map under the existing write lock and published during upkeep. ExporterError is re-exported and marked non_exhaustive. The push-gateway feature falls back to the aws-lc-rs rustls provider and the protobuf build script uses protox instead of protoc; the workspace disables default features, so the listener, push-gateway and protobuf code is not built. No new unsafe code."
+
+[[audits.metrics-util]]
+who = "Claude (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "0.20.4 -> 0.21.0"
+notes = "Reviewed the checksum-verified crates.io package delta, focusing on the AtomicBucket rewrite. Values go into per-thread stripes of raw-allocated blocks; each slot is written once and published by a release store of its ready flag, and readers only form slices over the leading run of published slots. Clearing detaches a stripe's list, flips a phase bit and waits until every operation that entered in the previous phase has exited before freeing the blocks. Drop now frees the remaining blocks and values instead of leaking them, and Sync requires T: Send + Sync. New loom tests cover the protocol behind cfg(loom), which this workspace does not set. The reservoir sampling fix, recency tracking and shared descriptions are safe Rust. crossbeam-epoch is removed and rand moves to 0.10."
+
 [[audits.pin-project]]
 who = "Codex (AI-assisted review)"
 criteria = "safe-to-deploy"
@@ -36,6 +54,12 @@ who = "Codex (AI-assisted review)"
 criteria = "safe-to-deploy"
 delta = "0.10.3 -> 0.10.4"
 notes = "Reviewed the checksum-verified crates.io package delta. Serde-gated UniformDuration deserialization adds range and overflow validation and reuses the underlying integer sampler for large ranges. The workspace uses primitive integer random and random_range, with unchanged APIs, runtime dependencies and Rust requirement."
+
+[[audits.rand_xoshiro]]
+who = "Claude (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "0.7.0 -> 0.8.2"
+notes = "Reviewed the checksum-verified crates.io package delta. The generators move to rand_core 0.10 and the 2024 edition, keep their output algorithms and zero-seed fallback, and add state export plus jump_n and jump_ce methods backed by new F2[x] polynomial arithmetic. Rust 1.85 is now required. No unsafe code or I/O."
 
 [[audits.sentry]]
 who = "Codex (AI-assisted review)"
@@ -96,6 +120,12 @@ who = "Codex (AI-assisted review)"
 criteria = "safe-to-deploy"
 delta = "0.49.5 -> 0.49.6"
 notes = "Reviewed the checksum-verified crates.io package delta. Runtime Rust sources, dependency requirements, features and the Rust requirement are unchanged."
+
+[[audits.sketches-ddsketch]]
+who = "Claude (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "0.3.1 -> 0.4.2"
+notes = "Reviewed the checksum-verified crates.io package delta. Adds a Java-compatible encoder and decoder in safe Rust, without length-driven preallocation; metrics-util does not call them. Store bins accept weighted counts, and merging now sums the collapsed bins of the sketch being merged rather than its own. Dependencies are unchanged, with no unsafe code or I/O."
 
 [[audits.url]]
 who = "Codex (AI-assisted review)"
