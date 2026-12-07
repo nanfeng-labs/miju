@@ -64,7 +64,8 @@ flowchart LR
 ```
 
 Clones share `entries`, `pending`, and the active file handle, but each handle
-has its own read cursor. They do not claim tasks exclusively. The backend's
+has its own read cursor and its own staged changes, described under file
+flushing below. They do not claim tasks exclusively. The backend's
 acknowledgement layer converts the handler outcome to JSON, representing errors
 as strings, and calls `set_result` using the internal line identifier.
 
@@ -151,11 +152,29 @@ offset. If any result rewrite is pending, flushing writes the complete snapshot
 to a securely created temporary file in the same directory, preserves permissions, replaces the
 target, and updates the shared file handle.
 
-Only successful flushing clears `pending`. Failure retains pending changes and
-does not roll back in-memory updates; it also does not guarantee that the file
-was left unchanged. Keep the storage alive, resolve the error, and retry `flush`.
+Each handle, clones included, stages its own changes, and its `flush`, sink
+flush and sink close report the outcome of those changes only. A flush with
+nothing of its own staged returns `Ok` without reporting other handles' writes.
+Because the file is one ordered record, writing a handle's changes can also
+write changes that other handles staged: appends reach the file in the order
+they were staged, and a rewrite writes the whole snapshot. Those changes then
+count as written, and their handles' next flush returns `Ok`. Every flush also
+writes changes left by dropped clones, after its own, and discards their
+outcome. A task submitted with the idempotency key of a task that is still
+staged is not staged again: the submitting handle's flush writes that staged
+task and reports its outcome, so `Ok` means a record with the key is in the
+file.
+
+A worker's shutdown does not flush. Its acknowledgement handle writes each
+result when it stores it, whatever the sync policy, and reports a failed write
+to the acknowledgement.
+
+Only a successful write removes changes from `pending`. Failure retains them
+for their handle's next flush and does not roll back in-memory updates; it also
+does not guarantee that the file was left unchanged. Keep the storage alive,
+resolve the error, and retry `flush` on the handle that staged the change.
 File operations are synchronous. Flushing does not sync the file or directory
-to durable media, and dropping storage does not flush pending changes.
+to durable media, and dropping the last handle does not flush pending changes.
 
 Appending a task wakes waiting readers.
 
@@ -181,10 +200,10 @@ File operations are synchronous, including those invoked through async traits.
 - Concurrent operations on clones can return `WouldBlockLock`. A push returns it
   before staging its task, so retrying the push is safe; flushing waits for
   clones instead. An I/O failure can occur after a mutation is staged in memory;
-  retry `flush` to persist it.
+  retry `flush` on the same handle to persist it.
 - Flushing does not sync the file or directory to durable media. Cross-process
   coordination, crash or power-loss recovery, and exactly-once execution are
-  not provided. Dropping storage does not flush pending changes.
+  not provided. Dropping the last handle does not flush pending changes.
 - The CSV adapter splits on commas without quoting or escaping. Its flattened
   arguments and metadata do not preserve all JSON types, keys, or changing schemas.
   Prefer JSON for structured data. CSV is not a general-purpose interchange
