@@ -209,8 +209,15 @@ blocking code or stop work that the handler has spawned independently.
 
 For explicit layer composition, `layers::limit` exposes
 `ConcurrencyLimitLayer`, `GlobalConcurrencyLimitLayer`, and `RateLimitLayer`;
-`layers::TimeoutLayer` provides the timeout layer. Clones of a
-`GlobalConcurrencyLimitLayer` share a concurrency budget across workers.
+`layers::TimeoutLayer` provides the timeout layer. A limit layer reserves its
+permit in `poll_ready` and keeps it while its worker waits for the next task, so
+do not apply one `GlobalConcurrencyLimitLayer` to several workers. To bound
+tasks across workers, give each one the same `SharedCapacity` with
+`WorkerBuilder::share_capacity`: a worker takes a slot only when it is ready to
+fetch, and returns it when its backend has no task. A slot stays with the task's
+service future until that future completes or is dropped. A timeout outside
+`parallelize`, or stopping the worker, drops that future while the spawned
+handler keeps running, so the slot no longer covers that handler.
 
 ## Retries
 

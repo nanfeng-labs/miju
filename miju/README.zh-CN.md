@@ -191,7 +191,11 @@ async fn main() -> Result<(), BoxDynError> {
 超时到期会丢弃内层 Future，但无法抢占阻塞代码，也无法停止处理器独立派生的工作。
 
 需要显式组合层时，`layers::limit` 提供 `ConcurrencyLimitLayer`、`GlobalConcurrencyLimitLayer` 和 `RateLimitLayer`；
-`layers::TimeoutLayer` 提供超时层。`GlobalConcurrencyLimitLayer` 的克隆在多个 Worker 之间共享并发额度。
+`layers::TimeoutLayer` 提供超时层。限流层在 `poll_ready` 中预留名额，并在 Worker 等待下一个任务时一直持有，
+因此不要把同一个 `GlobalConcurrencyLimitLayer` 应用到多个 Worker。需要跨 Worker 限制任务数时，
+通过 `WorkerBuilder::share_capacity` 给每个 Worker 同一个 `SharedCapacity`：Worker 只在准备领取任务时取得名额，
+后端暂无任务时立即归还。名额跟随任务的服务 Future，直到该 Future 完成或被丢弃。
+位于 `parallelize` 外层的超时或停止 Worker 会丢弃该 Future，而派生的处理器仍继续运行，此时名额不再覆盖该处理器。
 
 ## 重试
 
