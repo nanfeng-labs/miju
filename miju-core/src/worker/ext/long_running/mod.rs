@@ -269,6 +269,7 @@ where
             source: this.source,
             shutdown: this.shutdown,
             event_handler: this.event_handler,
+            capacity: this.capacity,
         }
     }
 }
