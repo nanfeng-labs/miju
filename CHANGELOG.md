@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(deps): replace yanked Serde 1.0.229 with 1.0.230 ([#165](https://github.com/nanfeng-labs/miju/pull/165))
 - deps: bump metrics to 0.25.1 and metrics-exporter-prometheus to 0.19.0 ([#163](https://github.com/nanfeng-labs/miju/pull/163))
 - fix(deps): update serde\_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 ([#164](https://github.com/nanfeng-labs/miju/pull/164))
 - feat(workflow): add broadcast workflow with per-worker decisions ([#148](https://github.com/nanfeng-labs/miju/pull/148))
