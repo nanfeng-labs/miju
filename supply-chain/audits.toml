@@ -55,6 +55,12 @@ criteria = "safe-to-deploy"
 delta = "0.10.3 -> 0.10.4"
 notes = "Reviewed the checksum-verified crates.io package delta. Serde-gated UniformDuration deserialization adds range and overflow validation and reuses the underlying integer sampler for large ranges. The workspace uses primitive integer random and random_range, with unchanged APIs, runtime dependencies and Rust requirement."
 
+[[audits.rand]]
+who = "Claude (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "0.10.4 -> 0.10.5"
+notes = "Reviewed the checksum-verified crates.io package delta. WeightedIndex::update_weights returns Error::Overflow on an overflowing integer weight sum and gains a Weight bound; index::sample_weighted clamps amount to length instead of asserting; the std rejection sampler uses a multiplicative hasher for u32/u64 index keys only. No unsafe code, I/O, new dependencies or Rust requirement change. The workspace uses only random and random_range."
+
 [[audits.rand_xoshiro]]
 who = "Claude (AI-assisted review)"
 criteria = "safe-to-deploy"
