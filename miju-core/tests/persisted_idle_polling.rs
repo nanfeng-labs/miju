@@ -1,12 +1,16 @@
 //! An idle Persisted driver fetches again on a polling strategy's schedule,
-//! independently of its heartbeat interval.
+//! independently of its heartbeat interval, and waits for that wakeup after
+//! an empty batch even when the storage round trip completes later.
 
 #![cfg(feature = "sleep")]
 
 use std::{
     collections::VecDeque,
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -25,7 +29,12 @@ use miju_core::{
 };
 
 #[derive(Clone, Debug, Default)]
-struct Provider(Arc<Mutex<VecDeque<Task<u32>>>>);
+struct Provider {
+    tasks: Arc<Mutex<VecDeque<Task<u32>>>>,
+    fetches: Arc<AtomicUsize>,
+    // A database round trip completes on a later poll.
+    latency: Option<Duration>,
+}
 
 impl Persistence for Provider {
     type Compact = u32;
@@ -41,7 +50,11 @@ impl Persistence for Provider {
     }
 
     async fn fetch_next(&mut self, _: &WorkerContext) -> io::Result<Vec<Task<u32>>> {
-        Ok(self.0.lock().unwrap().pop_front().into_iter().collect())
+        self.fetches.fetch_add(1, Ordering::SeqCst);
+        if let Some(latency) = self.latency {
+            tokio::time::sleep(latency).await;
+        }
+        Ok(self.tasks.lock().unwrap().pop_front().into_iter().collect())
     }
 
     async fn reenqueue_abandoned(
@@ -50,7 +63,7 @@ impl Persistence for Provider {
         _: &WorkerContext,
     ) -> io::Result<u64> {
         let len = tasks.len() as u64;
-        self.0.lock().unwrap().extend(tasks);
+        self.tasks.lock().unwrap().extend(tasks);
         Ok(len)
     }
 
@@ -59,7 +72,7 @@ impl Persistence for Provider {
     }
 
     async fn push_tasks(&mut self, tasks: Vec<Task<u32>>) -> io::Result<()> {
-        self.0.lock().unwrap().extend(tasks);
+        self.tasks.lock().unwrap().extend(tasks);
         Ok(())
     }
 }
@@ -137,10 +150,12 @@ async fn record(value: u32, ran: Data<Ran>) -> io::Result<u32> {
     Ok(value)
 }
 
-#[tokio::test]
-async fn idle_driver_fetches_on_the_polling_interval() {
-    let provider = Provider::default();
-    let tasks = provider.0.clone();
+async fn picks_up_a_task_added_while_idle(latency: Option<Duration>) {
+    let provider = Provider {
+        latency,
+        ..Provider::default()
+    };
+    let tasks = provider.tasks.clone();
     let ran = Ran::default();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     // A separate task, so only the worker's own timers can wake it.
@@ -172,4 +187,64 @@ async fn idle_driver_fetches_on_the_polling_interval() {
     stop.send(()).unwrap();
     worker.await.unwrap().unwrap();
     assert_eq!(observed, [7]);
+}
+
+#[tokio::test]
+async fn idle_driver_fetches_on_the_polling_interval() {
+    picks_up_a_task_added_while_idle(None).await;
+}
+
+#[tokio::test]
+async fn idle_driver_with_a_slow_fetch_fetches_on_the_polling_interval() {
+    picks_up_a_task_added_while_idle(Some(Duration::from_millis(5))).await;
+}
+
+/// Counts the fetches of an idle worker whose storage round trip takes 5ms.
+async fn slow_idle_fetches(interval: Option<Duration>) -> usize {
+    let provider = Provider {
+        latency: Some(Duration::from_millis(5)),
+        ..Provider::default()
+    };
+    let fetches = provider.fetches.clone();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let stopped = async move {
+        let _ = stopped.await;
+        Ok::<(), WorkerError>(())
+    };
+    let adapter = Adapter(Persisted::new(provider));
+    let worker = match interval {
+        None => tokio::spawn(
+            WorkerBuilder::new("idle")
+                .backend(adapter)
+                .data(Ran::default())
+                .build(record)
+                .run_until(stopped),
+        ),
+        Some(interval) => tokio::spawn(
+            WorkerBuilder::new("idle")
+                .backend(adapter.poll_with_interval(interval))
+                .data(Ran::default())
+                .build(record)
+                .run_until(stopped),
+        ),
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let count = fetches.load(Ordering::SeqCst);
+    stop.send(()).unwrap();
+    worker.await.unwrap().unwrap();
+    count
+}
+
+#[tokio::test]
+async fn slow_empty_fetch_waits_for_the_next_heartbeat() {
+    // The heartbeat is an hour away, so nothing should fetch again.
+    let count = slow_idle_fetches(None).await;
+    assert!(count <= 2, "{count} fetches in 500ms");
+}
+
+#[tokio::test]
+async fn slow_empty_fetch_waits_for_the_polling_interval() {
+    // The first fetch plus about one per 100ms tick.
+    let count = slow_idle_fetches(Some(Duration::from_millis(100))).await;
+    assert!(count <= 7, "{count} fetches in 500ms");
 }
