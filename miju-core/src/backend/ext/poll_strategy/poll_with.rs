@@ -114,15 +114,19 @@ mod tests {
         time::Duration,
     };
 
-    use futures_util::SinkExt;
+    use futures_channel::mpsc::unbounded;
+    use futures_util::{SinkExt, stream};
 
     use crate::{
         backend::{
             Backend,
-            ext::poll_strategy::{IntervalStrategy, PollStrategy, PollWith},
+            ext::poll_strategy::{
+                FutureStrategy, IntervalStrategy, PollStrategy, PollWith, Strategy, StreamStrategy,
+            },
             memory::MemoryStorage,
         },
         task::Task,
+        timer::sleep,
         worker::context::WorkerContext,
     };
 
@@ -171,5 +175,78 @@ mod tests {
     #[test]
     fn zero_interval_keeps_waking_an_idle_backend() {
         assert_idle_backend_keeps_waking(IntervalStrategy::new(Duration::ZERO));
+    }
+
+    #[test]
+    fn future_keeps_waking_an_idle_backend() {
+        let interval = Duration::from_millis(10);
+        assert_idle_backend_keeps_waking(FutureStrategy::new(move |_| sleep(interval)));
+    }
+
+    #[test]
+    fn combined_future_keeps_waking_an_idle_backend() {
+        let interval = Duration::from_millis(10);
+        let strategy = FutureStrategy::new(move |_| sleep(interval));
+        assert_idle_backend_keeps_waking(Strategy::new().apply(strategy));
+    }
+
+    #[test]
+    fn ready_future_keeps_waking_an_idle_backend() {
+        assert_idle_backend_keeps_waking(FutureStrategy::new(|_| std::future::ready(())));
+    }
+
+    #[test]
+    fn always_ready_stream_keeps_waking_without_draining_it() {
+        assert_idle_backend_keeps_waking(StreamStrategy::new(stream::repeat(())));
+    }
+
+    #[test]
+    fn stream_keeps_waking_after_notifications_find_no_task() {
+        let (notify, notifications) = unbounded();
+        let strategy = StreamStrategy::new(notifications);
+        let mut backend = PollWith::new(MemoryStorage::<u32>::new(), strategy);
+        let worker = WorkerContext::new("stream-polling");
+        let (tx, rx) = mpsc::channel();
+        let waker = Waker::from(Arc::new(Notify(tx)));
+        let mut cx = Context::from_waker(&waker);
+        assert!(backend.poll_ready(&mut cx, &worker).is_ready());
+        assert!(backend.poll_next(&mut cx, &worker).is_pending());
+
+        // Each announced task was claimed elsewhere before this worker polled.
+        for notification in 1..=3 {
+            notify.unbounded_send(()).unwrap();
+            assert!(
+                rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+                "notification {notification} did not wake the worker"
+            );
+            assert!(backend.poll_next(&mut cx, &worker).is_pending());
+        }
+    }
+
+    #[test]
+    fn queued_notifications_keep_the_stream_registered() {
+        let (notify, notifications) = unbounded();
+        let strategy = StreamStrategy::new(notifications);
+        let mut backend = PollWith::new(MemoryStorage::<u32>::new(), strategy);
+        let worker = WorkerContext::new("queued-notifications");
+        let (tx, rx) = mpsc::channel();
+        let waker = Waker::from(Arc::new(Notify(tx)));
+        let mut cx = Context::from_waker(&waker);
+        assert!(backend.poll_ready(&mut cx, &worker).is_ready());
+        for _ in 0..3 {
+            notify.unbounded_send(()).unwrap();
+        }
+
+        // Poll whenever woken, as a worker does, until the burst is consumed.
+        assert!(backend.poll_next(&mut cx, &worker).is_pending());
+        while rx.recv_timeout(Duration::from_millis(100)).is_ok() {
+            assert!(backend.poll_next(&mut cx, &worker).is_pending());
+        }
+
+        notify.unbounded_send(()).unwrap();
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "a notification after the burst did not wake the worker"
+        );
     }
 }

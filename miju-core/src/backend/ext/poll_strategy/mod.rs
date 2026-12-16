@@ -43,6 +43,12 @@ pub trait PollStrategy {
     /// # Contract
     /// If this returns `Poll::Pending`, the implementation **must** arrange
     /// for `cx.waker()` to be woken when it becomes ready to poll again.
+    ///
+    /// [`PollWith`] drives the strategy once per backend poll and does not
+    /// drive it again after `Poll::Ready(Some(()))`. A strategy that returns
+    /// it **must** also arrange for `cx.waker()` to be woken for its next
+    /// event, as the built-in strategies do. `Poll::Ready(None)` means the
+    /// strategy has no further events and arranges no wakeup.
     fn poll_drive(&mut self, cx: &mut Context<'_>, snapshot: &PollSnapshot) -> Poll<Option<()>>;
 
     /// Signifies a poll was made

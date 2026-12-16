@@ -19,7 +19,7 @@ use std::{
     fmt::Debug,
     ops::{Deref, DerefMut},
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
@@ -103,6 +103,8 @@ where
     fetched_empty: bool,
     heartbeat_timer: Option<Delay>,
     receiver: Option<Receiver<TaskEvent<P::Response>>>,
+    // Handles events of dispatched requests while `Dead`.
+    dead_events: Option<BoxSyncFuture<Result<(), P::Error>>>,
     shared_sender: Option<Sender<TaskEvent<P::Response>>>,
     sink_buffer: Vec<Task<P::Compact>>,
     sink_future: Option<BoxSyncFuture<Result<(), P::Error>>>,
@@ -120,6 +122,7 @@ where
             fetched_empty: false,
             heartbeat_timer: None,
             receiver: None,
+            dead_events: None,
             shared_sender: None,
             sink_buffer: Vec::new(),
             sink_future: None,
@@ -175,6 +178,7 @@ where
             inner,
             heartbeat_timer: None,
             receiver: None,
+            dead_events: None,
             shared_sender: None,
             state: State::NotBootstrapped,
             suspended_state: None,
@@ -227,6 +231,16 @@ where
         }
     }
 
+    /// Polls the events being handled while `Dead`, if any.
+    fn poll_dead_events(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), P::Error>> {
+        let Some(future) = &mut self.dead_events else {
+            return Poll::Ready(Ok(()));
+        };
+        let result = ready!(future.poll_unpin(cx));
+        self.dead_events = None;
+        Poll::Ready(result)
+    }
+
     /// Builds the task event layer and installs its receiver.
     ///
     /// The channel capacity is `batch_size * 4`. Calling this again replaces
@@ -272,6 +286,8 @@ where
     /// Buffered tasks and an already-started fetch are retained while heartbeat
     /// and event operations complete. An existing fetch keeps advancing during
     /// maintenance; no new fetch is started here.
+    /// After an error leaves the driver `Dead`, this still handles task events,
+    /// so requests that were already dispatched can finish sending them.
     pub fn poll_ready(
         &mut self,
         cx: &mut Context<'_>,
@@ -396,6 +412,26 @@ where
                     return Poll::Ready(Ok(()));
                 }
 
+                State::Dead => {
+                    if let Err(error) = ready!(self.poll_dead_events(cx)) {
+                        warn!(error = ?error, "poll_ready: Dead event handling failed");
+                        return Poll::Ready(Err(error));
+                    }
+                    if let Some(events) = self.try_drain_events(cx) {
+                        debug!(
+                            count = events.len(),
+                            "poll_ready: Dead -> handling events of dispatched requests"
+                        );
+                        let mut provider = self.inner.clone();
+                        let worker = worker.clone();
+                        let fut = async move { provider.handle_events(events, &worker).await };
+                        self.dead_events = Some(fut.boxed().into());
+                        continue;
+                    }
+                    trace!("poll_ready: State::Dead -> Ready(Ok)");
+                    return Poll::Ready(Ok(()));
+                }
+
                 _ => {
                     trace!(state = ?self.state, "poll_ready: state handled elsewhere -> Ready(Ok)");
                     return Poll::Ready(Ok(()));
@@ -517,6 +553,9 @@ where
             self.suspended_state = None;
         }
         self.fetched_empty = false;
+        if let Err(error) = ready!(self.poll_dead_events(cx)) {
+            return Poll::Ready(Err(error));
+        }
         loop {
             if matches!(self.state, State::Ready | State::Dead) {
                 if let Some(state) = self.suspended_state.take() {

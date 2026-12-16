@@ -85,9 +85,7 @@ where
                         let event = match res {
                             Ok(Some(res)) => Ok(Event::Success(Box::new(res))),
                             Ok(None) => Ok(Event::Stop),
-                            Err(CallAllError::ServiceError(e)) => {
-                                Ok(Event::Error(Arc::new(e.into())))
-                            }
+                            Err(CallAllError::ServiceError(e)) => Ok(Event::Error(Arc::new(e))),
                             Err(CallAllError::PollError(e)) => {
                                 Err(WorkerError::BackendError(e.into()))
                             }
