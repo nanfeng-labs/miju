@@ -99,6 +99,8 @@ where
     state: State<Task<P::Compact>, P::Error>,
     // Park only Buffered/Fetch while the active state drives maintenance.
     suspended_state: Option<State<Task<P::Compact>, P::Error>>,
+    // poll_ready finished a fetch with no tasks; poll_next reports it instead of fetching.
+    fetched_empty: bool,
     heartbeat_timer: Option<Delay>,
     receiver: Option<Receiver<TaskEvent<P::Response>>>,
     // Handles events of dispatched requests while `Dead`.
@@ -117,6 +119,7 @@ where
             inner: self.inner.clone(),
             state: State::NotBootstrapped,
             suspended_state: None,
+            fetched_empty: false,
             heartbeat_timer: None,
             receiver: None,
             dead_events: None,
@@ -179,6 +182,7 @@ where
             shared_sender: None,
             state: State::NotBootstrapped,
             suspended_state: None,
+            fetched_empty: false,
             sink_buffer: Vec::new(),
             sink_future: None,
         }
@@ -301,6 +305,10 @@ where
             if let Some(State::Fetch(future)) = &mut self.suspended_state {
                 if let Poll::Ready(result) = future.poll_unpin(cx) {
                     match result {
+                        Ok(tasks) if tasks.is_empty() => {
+                            self.suspended_state = None;
+                            self.fetched_empty = true;
+                        }
                         Ok(tasks) => {
                             self.suspended_state = Some(State::Buffered(tasks.into()));
                         }
@@ -456,6 +464,13 @@ where
         trace!("poll_next: poll: {state:?}", state = self.state);
         loop {
             match &mut self.state {
+                State::Ready if self.fetched_empty => {
+                    trace!("poll_next: poll_ready finished an empty batch -> parking waker");
+                    self.fetched_empty = false;
+                    worker.register_waker(cx);
+                    return Poll::Pending;
+                }
+
                 State::Ready => {
                     trace!("poll_next: State::Ready -> dispatching Fetch future");
                     let mut provider = self.inner.clone();
@@ -537,6 +552,7 @@ where
             // Preserve close's existing fetch-cancellation boundary before waiting on maintenance.
             self.suspended_state = None;
         }
+        self.fetched_empty = false;
         if let Err(error) = ready!(self.poll_dead_events(cx)) {
             return Poll::Ready(Err(error));
         }
@@ -955,6 +971,56 @@ mod tests {
         assert_eq!(provider.0.lock().unwrap().calls, ["register", "fetch"]);
         worker.wake();
         assert_eq!(count.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn empty_fetch_finished_by_poll_ready_parks_the_next_poll() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        for close in [false, true] {
+            let (provider, mut driver, worker) = fixture();
+            ready(&mut driver, &worker);
+            let gate = provider.gate("fetch");
+            let mut cx = Context::from_waker(noop_waker_ref());
+            assert!(driver.poll_next(&mut cx, &worker).is_pending());
+            gate.send(()).unwrap();
+            // A real storage round trip completes on the wakeup's poll_ready.
+            ready(&mut driver, &worker);
+            if close {
+                // Close discards the unreported batch, as it does an in-flight fetch.
+                assert!(matches!(
+                    driver.poll_close(&mut cx, &worker),
+                    Poll::Ready(Ok(()))
+                ));
+                ready(&mut driver, &worker);
+            } else {
+                let count = Arc::new(Count(AtomicUsize::new(0)));
+                let waker = count.clone().into();
+                assert!(
+                    driver
+                        .poll_next(&mut Context::from_waker(&waker), &worker)
+                        .is_pending()
+                );
+                assert_eq!(provider.0.lock().unwrap().calls, ["register", "fetch"]);
+                worker.wake();
+                assert_eq!(count.0.load(Ordering::Relaxed), 1);
+                ready(&mut driver, &worker);
+            }
+            // The next poll after a wakeup fetches again.
+            assert!(driver.poll_next(&mut cx, &worker).is_pending());
+            assert_eq!(
+                provider.0.lock().unwrap().calls,
+                ["register", "fetch", "fetch"]
+            );
+        }
     }
 
     #[test]
