@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(file-storage): wait for clones in worker reads and acknowledgements ([#168](https://github.com/nanfeng-labs/miju/pull/168))
 - fix(core): flush a pipe's own sends before closing its destination ([#167](https://github.com/nanfeng-labs/miju/pull/167))
 - deps(deps): bump rand from 0.10.4 to 0.10.5 ([#166](https://github.com/nanfeng-labs/miju/pull/166))
 - fix(deps): replace yanked Serde 1.0.229 with 1.0.230 ([#165](https://github.com/nanfeng-labs/miju/pull/165))
