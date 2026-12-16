@@ -14,7 +14,7 @@ use tower_service::Service;
 
 use crate::{
     backend::Backend,
-    error::BoxDynError,
+    error::{BoxDynError, WorkerStateError},
     worker::{
         WorkerContext,
         capacity::{CapacitySlot, SharedCapacity, Slot},
@@ -55,10 +55,11 @@ where
 impl<Svc, B> Stream for CallAllUnordered<Svc, B>
 where
     Svc: Service<B::Task>,
+    Svc::Error: Into<BoxDynError>,
     B: Backend + Unpin,
     B::Error: Sync + Send + 'static,
 {
-    type Item = Result<Option<Svc::Response>, CallAllError<B::Error, Svc::Error>>;
+    type Item = Result<Option<Svc::Response>, CallAllError<B::Error, BoxDynError>>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.project().inner.poll_next(cx)
@@ -75,6 +76,22 @@ pub enum CallAllError<PollError, ServiceError> {
     /// Error originating from the service
     #[error("Service error: {0}")]
     ServiceError(ServiceError),
+}
+
+/// Whether a readiness error says the worker is shutting down, as the
+/// lifecycle's refusal does when a stop lands during readiness.
+fn is_shutdown_refusal(error: &BoxDynError) -> bool {
+    let mut error: Option<&(dyn std::error::Error + 'static)> = Some(&**error);
+    while let Some(current) = error {
+        if matches!(
+            current.downcast_ref::<WorkerStateError>(),
+            Some(WorkerStateError::ShuttingDown)
+        ) {
+            return true;
+        }
+        error = current.source();
+    }
+    false
 }
 
 /// Leaves the capacity wait queue, if the worker shares capacity.
@@ -185,11 +202,12 @@ where
 impl<Svc, B, Q> Stream for CallAll<Svc, B, Q>
 where
     Svc: Service<B::Task>,
+    Svc::Error: Into<BoxDynError>,
     B: Backend + Unpin,
     Q: Drive<WithSlot<Svc::Future>>,
     B::Error: Into<BoxDynError> + Send + 'static,
 {
-    type Item = Result<Option<Svc::Response>, CallAllError<B::Error, Svc::Error>>;
+    type Item = Result<Option<Svc::Response>, CallAllError<B::Error, BoxDynError>>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
@@ -203,11 +221,15 @@ where
                 // nobody polls it, and the caller may not poll again soon. The
                 // slot this task just released must go to another worker.
                 stop_waiting(this.capacity);
-                return Poll::Ready(Some(result.map_err(CallAllError::ServiceError).map(Some)));
+                return Poll::Ready(Some(
+                    result
+                        .map_err(|error| CallAllError::ServiceError(error.into()))
+                        .map(Some),
+                ));
             }
 
-            // Shutdown requested (or backend naturally exhausted via eof) AND
-            // no in-flight work left: time to close.
+            // Shutdown requested, or dispatch ended (backend exhausted or a
+            // readiness error): drain in-flight work, then close.
             let shutting_down = *this.eof || this.worker.is_shutting_down();
 
             if shutting_down {
@@ -217,12 +239,9 @@ where
                     capacity.release();
                 }
                 if !this.queue.is_empty() {
-                    if !*this.eof
-                        && this
-                            .worker
-                            .backend_maintenance
-                            .load(std::sync::atomic::Ordering::SeqCst)
-                    {
+                    // In-flight requests may wait on the backend's event
+                    // receiver, however dispatch ended.
+                    if this.worker.backend_maintenance.load(Ordering::SeqCst) {
                         if let Poll::Ready(Err(error)) =
                             this.backend.as_mut().get_mut().poll_ready(cx, this.worker)
                         {
@@ -230,7 +249,9 @@ where
                         }
                         if let Poll::Ready(Some(result)) = this.queue.poll(cx) {
                             return Poll::Ready(Some(
-                                result.map_err(CallAllError::ServiceError).map(Some),
+                                result
+                                    .map_err(|error| CallAllError::ServiceError(error.into()))
+                                    .map(Some),
                             ));
                         }
                     }
@@ -274,9 +295,15 @@ where
                     return Poll::Pending;
                 }
                 Poll::Ready(Err(e)) => {
-                    *this.eof = true;
                     stop_waiting(this.capacity);
-                    return Poll::Ready(Some(Err(CallAllError::ServiceError(e))));
+                    let error = e.into();
+                    // A stop that landed after the check above is a shutdown,
+                    // not a service error.
+                    if this.worker.is_shutting_down() && is_shutdown_refusal(&error) {
+                        continue;
+                    }
+                    *this.eof = true;
+                    return Poll::Ready(Some(Err(CallAllError::ServiceError(error))));
                 }
                 Poll::Ready(Ok(())) => {}
             }
