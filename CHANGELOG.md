@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): park an idle Persisted worker after an empty asynchronous fetch ([#172](https://github.com/nanfeng-labs/miju/pull/172))
 - deps(deps): bump rand from 0.10.4 to 0.10.5 ([#166](https://github.com/nanfeng-labs/miju/pull/166))
 - fix(deps): replace yanked Serde 1.0.229 with 1.0.230 ([#165](https://github.com/nanfeng-labs/miju/pull/165))
 - deps: bump metrics to 0.25.1 and metrics-exporter-prometheus to 0.19.0 ([#163](https://github.com/nanfeng-labs/miju/pull/163))
