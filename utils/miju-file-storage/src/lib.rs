@@ -337,19 +337,40 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
         line_id: usize,
         result: serde_json::Value,
     ) -> Result<(), FileStorageError<A>> {
+        self.set_result_inner(line_id, result, false)
+    }
+
+    /// Without `wait_for_clones`, a clone holding the entry or pending-change
+    /// lock returns `WouldBlockLock` before anything is staged.
+    fn set_result_inner(
+        &mut self,
+        line_id: usize,
+        result: serde_json::Value,
+        wait_for_clones: bool,
+    ) -> Result<(), FileStorageError<A>> {
         {
-            let mut entries = self
-                .entries
-                .try_write()
-                .map_err(|_| FileStorageError::WouldBlockLock)?;
+            let mut entries = if wait_for_clones {
+                self.entries
+                    .write()
+                    .map_err(|_| FileStorageError::WouldBlockLock)?
+            } else {
+                self.entries
+                    .try_write()
+                    .map_err(|_| FileStorageError::WouldBlockLock)?
+            };
             let entry = entries
                 .get_mut(line_id)
                 .ok_or(FileStorageError::JobNotFound { line_id })?;
 
-            let mut pending = self
-                .pending
-                .try_write()
-                .map_err(|_| FileStorageError::WouldBlockLock)?;
+            let mut pending = if wait_for_clones {
+                self.pending
+                    .write()
+                    .map_err(|_| FileStorageError::WouldBlockLock)?
+            } else {
+                self.pending
+                    .try_write()
+                    .map_err(|_| FileStorageError::WouldBlockLock)?
+            };
             let mut updated = entry.clone();
             updated.result = Some(result);
 
@@ -651,7 +672,9 @@ where
         _: &WorkerContext,
     ) -> Poll<Option<Result<Self::Task, Self::Error>>> {
         loop {
-            let (line_id, mut job) = match self.poll_next_unpin(cx) {
+            // The worker cannot retry a failed read, so wait for a clone's
+            // write instead of returning `WouldBlockLock`.
+            let (line_id, mut job) = match self.poll_next_inner(cx, true) {
                 Poll::Ready(Some(Ok(entry))) => entry,
                 Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
                 Poll::Ready(None) => return Poll::Ready(None),
@@ -1077,7 +1100,9 @@ where
                     .parse()
                     .map_err(|e: ParseIntError| FileStorageError::Parse(e.to_string()))?
             };
-            this.set_result(line_id, val)?;
+            // A failed acknowledgement is not retried, so wait for clones
+            // instead of losing the result.
+            this.set_result_inner(line_id, val, true)?;
             Ok(())
         };
 
@@ -1353,6 +1378,49 @@ mod tests {
                 Poll::Ready(Some(Err(FileStorageError::WouldBlockLock)))
             ));
             assert_eq!(store.read_cursor, 0);
+        }
+    }
+
+    #[test]
+    fn public_result_writes_keep_contention_errors() {
+        use futures_util::SinkExt;
+
+        let mut store = JsonStorage::<u32>::new_temp().unwrap();
+        store
+            .start_send_unpin(TaskBuilder::new(Value::from(1)).build())
+            .unwrap();
+        let entries = Arc::clone(&store.entries);
+        let reader = entries.read().unwrap();
+        assert!(matches!(
+            store.set_result(0, serde_json::json!({"Ok": 2})),
+            Err(FileStorageError::WouldBlockLock)
+        ));
+        drop(reader);
+        assert!(store.entries.read().unwrap()[0].result.is_none());
+    }
+
+    #[test]
+    fn both_result_write_modes_preserve_poison_errors() {
+        use futures_util::SinkExt;
+
+        let mut store = JsonStorage::<u32>::new_temp().unwrap();
+        store
+            .start_send_unpin(TaskBuilder::new(Value::from(1)).build())
+            .unwrap();
+        let entries = Arc::clone(&store.entries);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = entries.write().unwrap();
+                panic!("poison entries for the result write check");
+            })
+            .join()
+            .is_err()
+        );
+        for wait_for_clones in [false, true] {
+            assert!(matches!(
+                store.set_result_inner(0, serde_json::json!({"Ok": 2}), wait_for_clones),
+                Err(FileStorageError::WouldBlockLock)
+            ));
         }
     }
 
