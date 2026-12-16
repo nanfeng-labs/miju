@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 - fix(core): keep stream and future poll strategies waking after each event ([#171](https://github.com/nanfeng-labs/miju/pull/171))
+- fix(core): keep draining persisted events after dispatch ends on an error ([#170](https://github.com/nanfeng-labs/miju/pull/170))
+- fix(workflow): record a fan-out node's task for every branch it starts ([#169](https://github.com/nanfeng-labs/miju/pull/169))
+- fix(file-storage): wait for clones in worker reads and acknowledgements ([#168](https://github.com/nanfeng-labs/miju/pull/168))
+- fix(core): flush a pipe's own sends before closing its destination ([#167](https://github.com/nanfeng-labs/miju/pull/167))
 - deps(deps): bump rand from 0.10.4 to 0.10.5 ([#166](https://github.com/nanfeng-labs/miju/pull/166))
 - fix(deps): replace yanked Serde 1.0.229 with 1.0.230 ([#165](https://github.com/nanfeng-labs/miju/pull/165))
 - deps: bump metrics to 0.25.1 and metrics-exporter-prometheus to 0.19.0 ([#163](https://github.com/nanfeng-labs/miju/pull/163))

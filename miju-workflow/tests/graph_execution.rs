@@ -261,6 +261,7 @@ async fn assert_fan_out_join_uses_current_predecessor(stale_predecessor: bool) {
             assert!(node_task_ids.contains_key(&side.id()));
             let mut expected = context.node_task_ids;
             expected.extend(node_task_ids.clone());
+            expected.insert(tail.id(), TaskId::from_string(&id));
             side_history = Some(expected);
         }
         if context.current_node == side.id() {
@@ -297,12 +298,12 @@ async fn assert_fan_out_join_uses_current_predecessor(stale_predecessor: bool) {
 }
 
 #[tokio::test]
-async fn fan_out_into_join_preserves_current_predecessor_without_changing_side_history() {
+async fn fan_out_records_current_predecessor_for_join_and_side() {
     assert_fan_out_join_uses_current_predecessor(false).await;
 }
 
 #[tokio::test]
-async fn fan_out_into_join_replaces_stale_predecessor_without_changing_side_history() {
+async fn fan_out_replaces_stale_predecessor_for_join_and_side() {
     assert_fan_out_join_uses_current_predecessor(true).await;
 }
 
@@ -347,7 +348,10 @@ async fn fan_out_side_accepts_current_id_with_comma() {
         let task = next_task(&mut queue).await;
         if task.task_id() == node_task_ids.get(&side.id()) {
             let context = GraphFlowContext::extract(task.metadata()).unwrap();
-            assert!(!context.node_task_ids.contains_key(&tail.id()));
+            assert_eq!(
+                context.node_task_ids.get(&tail.id()),
+                Some(&TaskId::from_string("current,tail"))
+            );
             completed.push(service.clone().oneshot(task).await.unwrap());
         }
     }
@@ -583,10 +587,14 @@ async fn fan_out_uses_fresh_dependency_ids_and_preserves_history() {
         assert_eq!(next.current_position, 2);
         assert_eq!(next.prev_node, Some(NodeIndex::new(0)));
         assert!(!next.is_initial);
-        assert_eq!(next.node_task_ids.len(), 3);
+        assert_eq!(next.node_task_ids.len(), 4);
         assert_eq!(
             next.node_task_ids.get(&NodeIndex::new(99)),
             context.node_task_ids.get(&NodeIndex::new(99))
+        );
+        assert_eq!(
+            next.node_task_ids.get(&NodeIndex::new(0)),
+            Some(&TaskId::from_string("request"))
         );
         for (node, id) in &node_task_ids {
             assert_eq!(next.node_task_ids.get(node), Some(id));

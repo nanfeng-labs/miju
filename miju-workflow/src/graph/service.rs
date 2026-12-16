@@ -71,8 +71,9 @@ use crate::graph::response::GraphNodeResponse;
 /// A join runs in the task enqueued by its predecessor with the longest path from
 /// an entry node, with ties going to the highest node index; other predecessors'
 /// tasks return a waiting response. Fan-out records fresh IDs for newly enqueued
-/// nodes and retains other mappings, so the designated predecessor knows the task
-/// IDs of predecessors created at fan-outs it descends from. Each continuation
+/// nodes and, when available, the fanning-out node's own task ID, and retains
+/// other mappings. The designated predecessor therefore knows the task IDs of the
+/// fan-out nodes it descends from and of the tasks they enqueued. Each continuation
 /// into a join records the current predecessor's task ID when available.
 /// Independently extended branches do not merge mappings: if the designated
 /// predecessor lacks a dependency's task ID, the join returns
@@ -573,14 +574,6 @@ where
                         })?;
                     new_context.is_initial = false;
 
-                    let outgoing_nodes = outgoing_nodes
-                        .into_iter()
-                        .map(|node| {
-                            let is_join =
-                                graph.neighbors_directed(node, Direction::Incoming).count() > 1;
-                            (node, is_join)
-                        })
-                        .collect();
                     let next_task_ids = fan_out_next_nodes(
                         &backend,
                         outgoing_nodes,
@@ -603,7 +596,7 @@ where
 
 async fn fan_out_next_nodes<B, Err, CdcErr>(
     backend: &B,
-    outgoing_nodes: Vec<(NodeIndex, bool)>,
+    outgoing_nodes: Vec<NodeIndex>,
     context: &GraphFlowContext,
     current_task_id: Option<&TaskId>,
     input: &B::Compact,
@@ -626,28 +619,27 @@ where
     let mut enqueue_futures = vec![];
     let next_nodes = outgoing_nodes
         .iter()
-        .map(|(node, _)| (*node, B::Id::generate()))
+        .map(|node| (*node, B::Id::generate()))
         .collect::<HashMap<NodeIndex, TaskId>>();
     let mut node_task_ids = context.node_task_ids.clone();
     node_task_ids.extend(next_nodes.clone());
-    for (outgoing_node, is_join) in outgoing_nodes.into_iter() {
+    // Every branch records this node's task: a join may be reached both directly
+    // and through a branch that starts here.
+    if let Some(current_task_id) = current_task_id {
+        node_task_ids.insert(context.current_node, current_task_id.clone());
+    }
+    for outgoing_node in outgoing_nodes {
         let task_id = next_nodes
             .get(&outgoing_node)
             .ok_or(GraphFlowError::Service(GraphServiceError::MissingNextNode))?
             .clone();
-        let mut child_node_task_ids = node_task_ids.clone();
-        if is_join {
-            if let Some(current_task_id) = current_task_id {
-                child_node_task_ids.insert(context.current_node, current_task_id.clone());
-            }
-        }
         let task = TaskBuilder::new(input.clone())
             .task_id(task_id)
             .metadata(&GraphFlowContext {
                 prev_node: context.prev_node,
                 current_node: outgoing_node,
                 completed_nodes: context.completed_nodes.clone(),
-                node_task_ids: child_node_task_ids,
+                node_task_ids: node_task_ids.clone(),
                 current_position,
                 is_initial: context.is_initial,
                 root_task_id: context.root_task_id.clone(),
