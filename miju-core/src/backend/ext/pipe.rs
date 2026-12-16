@@ -46,7 +46,13 @@
 //! controls submission and destination backend readiness controls consumption.
 //! An empty destination can therefore receive tasks before it is ready to yield
 //! them, and already available destination tasks can be consumed while the source
-//! is pending. Shutdown closes only the destination backend.
+//! is pending.
+//!
+//! Like any producer, the pipe flushes its own sends: on shutdown it first
+//! waits until the destination sink has flushed the tasks the pipe sent into it,
+//! then closes the destination backend. A failed flush is the close error.
+//! Shutdown closes neither the source nor the destination sink, and leaves the
+//! sink alone when the pipe has nothing unflushed in it.
 use std::fmt::Debug;
 use std::fmt::{self};
 use std::{
@@ -76,6 +82,8 @@ pub struct Pipe<Dst, S> {
     pub(crate) from: S,
     pub(crate) into: Dst,
     source_done: bool,
+    /// The pipe sent tasks into the destination that no flush has confirmed.
+    unflushed: bool,
 }
 
 impl<S, Dst> Pipe<Dst, S> {
@@ -89,6 +97,7 @@ impl<S, Dst> Pipe<Dst, S> {
             from,
             into,
             source_done: false,
+            unflushed: false,
         }
     }
 }
@@ -108,6 +117,8 @@ impl<Dst: Clone, S: Clone> Clone for Pipe<Dst, S> {
             from: self.from.clone(),
             into: self.into.clone(),
             source_done: self.source_done,
+            // The clone has sent nothing yet.
+            unflushed: false,
         }
     }
 }
@@ -185,6 +196,7 @@ where
                         return Poll::Ready(Some(Err(PipeError::Inner(e.into()))));
                     }
 
+                    self.unflushed = true;
                     trace!("poll_next: task sent to destination");
                 }
                 Poll::Ready(Some(Err(e))) => {
@@ -203,10 +215,12 @@ where
         match TSink::poll_flush(Pin::new(&mut self.into), cx) {
             Poll::Ready(Err(e)) => {
                 trace!(error = ?e, "poll_next: destination flush failed");
+                self.unflushed = false;
                 return Poll::Ready(Some(Err(PipeError::Inner(e.into()))));
             }
             Poll::Ready(Ok(())) => {
                 trace!("poll_next: destination flushed");
+                self.unflushed = false;
             }
             Poll::Pending => {}
         }
@@ -227,6 +241,20 @@ where
         cx: &mut Context<'_>,
         worker: &WorkerContext,
     ) -> Poll<Result<(), Self::Error>> {
+        // The destination may buffer what the pipe sent until a flush, and its
+        // backend close need not flush a sink other producers share. Flush only
+        // when the pipe has sends of its own outstanding, so another producer's
+        // write result stays with that producer.
+        if self.unflushed {
+            trace!("poll_close: flushing tasks sent to destination");
+            let flushed = ready!(TSink::poll_flush(Pin::new(&mut self.into), cx));
+            self.unflushed = false;
+            if let Err(e) = flushed {
+                trace!(error = ?e, "poll_close: destination flush failed");
+                return Poll::Ready(Err(PipeError::Inner(e.into())));
+            }
+        }
+
         trace!("poll_close: closing destination");
 
         self.into.poll_close(cx, worker).map_err(|e| {
