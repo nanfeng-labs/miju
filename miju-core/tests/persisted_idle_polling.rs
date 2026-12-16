@@ -11,11 +11,12 @@ use std::{
     time::Duration,
 };
 
+use futures_channel::mpsc;
 use miju_core::{
     backend::{
         Backend, BackendConfig, WireFormatBackend,
         codec::Codec,
-        ext::BackendExt,
+        ext::{BackendExt, poll_strategy::FutureStrategy},
         finalize::Durable,
         persistence::{Persisted, Persistence, TaskEvent, TaskPersistLayer},
     },
@@ -137,6 +138,16 @@ async fn record(value: u32, ran: Data<Ran>) -> io::Result<u32> {
     Ok(value)
 }
 
+async fn wait_for_first_run(ran: &Ran) -> Vec<u32> {
+    for _ in 0..100 {
+        if !ran.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ran.lock().unwrap().clone()
+}
+
 #[tokio::test]
 async fn idle_driver_fetches_on_the_polling_interval() {
     let provider = Provider::default();
@@ -162,13 +173,68 @@ async fn idle_driver_fetches_on_the_polling_interval() {
         .lock()
         .unwrap()
         .push_back(TaskBuilder::new(7).task_id(1u64.into()).build());
-    for _ in 0..100 {
-        if !ran.lock().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let observed = ran.lock().unwrap().clone();
+    let observed = wait_for_first_run(&ran).await;
+    stop.send(()).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(observed, [7]);
+}
+
+#[tokio::test]
+async fn idle_driver_fetches_on_each_notification() {
+    let provider = Provider::default();
+    let tasks = provider.0.clone();
+    let ran = Ran::default();
+    let (notify, notifications) = mpsc::unbounded::<()>();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let worker = tokio::spawn(
+        WorkerBuilder::new("notified")
+            .backend(Adapter(Persisted::new(provider)).poll_with_stream(notifications))
+            .data(ran.clone())
+            .build(record)
+            .run_until(async move {
+                let _ = stopped.await;
+                Ok::<(), WorkerError>(())
+            }),
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The announced task was claimed by another worker before this one fetched.
+    notify.unbounded_send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tasks
+        .lock()
+        .unwrap()
+        .push_back(TaskBuilder::new(7).task_id(1u64.into()).build());
+    notify.unbounded_send(()).unwrap();
+    let observed = wait_for_first_run(&ran).await;
+    stop.send(()).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(observed, [7]);
+}
+
+#[tokio::test]
+async fn idle_driver_fetches_each_time_the_polling_future_completes() {
+    let provider = Provider::default();
+    let tasks = provider.0.clone();
+    let ran = Ran::default();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let strategy = FutureStrategy::new(|_| miju_core::timer::sleep(Duration::from_millis(20)));
+    let worker = tokio::spawn(
+        WorkerBuilder::new("future-polling")
+            .backend(Adapter(Persisted::new(provider)).poll_with_strategy(strategy))
+            .data(ran.clone())
+            .build(record)
+            .run_until(async move {
+                let _ = stopped.await;
+                Ok::<(), WorkerError>(())
+            }),
+    );
+    // The first future completes while the store is still empty.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tasks
+        .lock()
+        .unwrap()
+        .push_back(TaskBuilder::new(7).task_id(1u64.into()).build());
+    let observed = wait_for_first_run(&ran).await;
     stop.send(()).unwrap();
     worker.await.unwrap().unwrap();
     assert_eq!(observed, [7]);
