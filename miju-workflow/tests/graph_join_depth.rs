@@ -104,6 +104,35 @@ async fn join_across_unequal_branches_runs_once_for_any_node_order() {
 }
 
 #[tokio::test]
+async fn join_reached_directly_and_through_a_descendant_runs_once() {
+    // `a -> mid -> join` and `a -> join`: the join runs in `mid`'s task, which
+    // must know the task that ran `a`.
+    for below_entry in [false, true] {
+        let graph = GraphFlow::<Backend>::new("transitive");
+        // Both join dependencies stay builders, so connect edges on clones.
+        let a = graph.add_task(|value: u32| async move { value });
+        if below_entry {
+            let entry = graph.add_task(|value: u32| async move { value });
+            a.clone().depends_on(&entry);
+        }
+        let mid = graph.add_task(|value: u32| async move { value + 1 });
+        mid.clone().depends_on(&a);
+        let joined = Arc::new(Mutex::new(Vec::new()));
+        let record = joined.clone();
+        let _join = graph
+            .add_task(move |(a, mid): (u32, u32)| {
+                record.lock().unwrap().push((a, mid));
+                async move { a + mid }
+            })
+            .depends_on((&a, &mid));
+
+        let (joined, errors) = run(graph, joined).await;
+        assert_eq!(joined, vec![(7, 8)], "below_entry={below_entry}");
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+#[tokio::test]
 async fn join_without_a_recorded_predecessor_id_reports_an_error() {
     // The deepest predecessor descends from `x`, but `c` gets its task ID later in
     // the other branch, so the join cannot locate `c`'s result.
