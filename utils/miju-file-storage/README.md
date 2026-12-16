@@ -67,7 +67,7 @@ Clones share `entries`, `pending`, and the active file handle, but each handle
 has its own read cursor and its own staged changes, described under file
 flushing below. They do not claim tasks exclusively. The backend's
 acknowledgement layer converts the handler outcome to JSON, representing errors
-as strings, and calls `set_result` using the internal line identifier.
+as strings, and stores it like `set_result` using the internal line identifier.
 
 `WaitForCompletion` reads shared in-memory records rather than reopening the file:
 
@@ -197,10 +197,12 @@ File operations are synchronous, including those invoked through async traits.
 - Clones have independent read cursors and do not implement exclusive task
   claiming. Independently opening the same path does not share in-memory state
   or file-handle replacement; use one storage and its clones per file.
-- Concurrent operations on clones can return `WouldBlockLock`. A push returns it
-  before staging its task, so retrying the push is safe; flushing waits for
-  clones instead. An I/O failure can occur after a mutation is staged in memory;
-  retry `flush` on the same handle to persist it.
+- Concurrent operations on clones can return `WouldBlockLock`. A push or
+  `set_result` returns it before staging its change, so retrying it is safe.
+  Flushing, a worker reading its next task and a worker's acknowledgement wait
+  for clones instead: the wait blocks the polling thread and has no fixed time
+  limit. An I/O failure can occur after a mutation is staged in memory; retry
+  `flush` on the same handle to persist it.
 - Flushing does not sync the file or directory to durable media. Cross-process
   coordination, crash or power-loss recovery, and exactly-once execution are
   not provided. Dropping the last handle does not flush pending changes.
