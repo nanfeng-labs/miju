@@ -131,6 +131,11 @@ version = "0.2.9"
 criteria = "safe-to-deploy"
 notes = "Unaudited email example dependency baseline; replace with a matching audit when available."
 
+[[exemptions.email_address]]
+version = "0.3.0"
+criteria = "safe-to-deploy"
+notes = "Unaudited Dependabot update baseline; replace with a matching audit when available."
+
 [[exemptions.enum_dispatch]]
 version = "0.3.13"
 criteria = "safe-to-deploy"
@@ -776,6 +781,11 @@ version = "1.54.1"
 criteria = "safe-to-deploy"
 notes = "Unaudited runtime baseline for miju-workflow; replace with a matching audit when available."
 
+[[exemptions.tokio]]
+version = "1.54.2"
+criteria = "safe-to-deploy"
+notes = "Unaudited Dependabot update baseline; replace with a matching audit when available."
+
 [[exemptions.tokio-macros]]
 version = "2.7.2"
 criteria = "safe-to-deploy"
@@ -811,10 +821,25 @@ version = "0.1.44"
 criteria = "safe-to-deploy"
 notes = "Unaudited initial baseline; replace with a matching audit when available."
 
+[[exemptions.tracing]]
+version = "0.1.45"
+criteria = "safe-to-deploy"
+notes = "Unaudited Dependabot update baseline; replace with a matching audit when available."
+
 [[exemptions.tracing-attributes]]
 version = "0.1.31"
 criteria = "safe-to-deploy"
 notes = "Unaudited example dependency baseline; replace with a matching audit when available."
+
+[[exemptions.tracing-attributes]]
+version = "0.1.32"
+criteria = "safe-to-deploy"
+notes = "Unaudited Dependabot update baseline; replace with a matching audit when available."
+
+[[exemptions.tracing-core]]
+version = "0.1.37"
+criteria = "safe-to-deploy"
+notes = "Unaudited Dependabot update baseline; replace with a matching audit when available."
 
 [[exemptions.tracing-opentelemetry]]
 version = "0.34.0"
@@ -825,6 +850,11 @@ notes = "Unaudited OpenTelemetry dependency baseline for miju; replace with a ma
 version = "0.3.23"
 criteria = "safe-to-deploy"
 notes = "Unaudited Prometheus dependency baseline for miju; replace with a matching audit when available."
+
+[[exemptions.tracing-subscriber]]
+version = "0.3.24"
+criteria = "safe-to-deploy"
+notes = "Unaudited Dependabot update baseline; replace with a matching audit when available."
 
 [[exemptions.ulid]]
 version = "3.0.0"
