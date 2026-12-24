@@ -8,6 +8,7 @@
 //! - Automatically breaks the circuit when a failure threshold is hit.
 //! - Configurable recovery timeout, success threshold, and half-open state behavior.
 //! - Integrates with worker middleware stack.
+//! - A rejected second delivery of a running task never ran, so it does not count.
 //!
 //! # Example
 //!

@@ -12,6 +12,7 @@ use tower_service::Service;
 
 use crate::error::BoxDynError;
 use crate::worker::ext::circuit_breaker::CircuitBreakerConfig;
+use crate::worker::lifecycle::TaskLifecycleError;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -346,6 +347,16 @@ where
                     Ok(response)
                 }
                 Err(e) => {
+                    let e = e.into();
+                    // A rejected duplicate never ran, so it says nothing about the
+                    // service. Return the probe it may have used.
+                    if TaskLifecycleError::is_duplicate(&e) {
+                        if let Ok(mut shared) = stats.write() {
+                            let calls = &mut shared.stats.half_open_calls;
+                            *calls = calls.saturating_sub(1);
+                        }
+                        return Err(e);
+                    }
                     // Record failure
                     if let Ok(mut shared) = stats.write() {
                         let SharedState {
@@ -369,7 +380,7 @@ where
                             CircuitState::Open => {}
                         }
                     }
-                    Err(e.into())
+                    Err(e)
                 }
             }
         })
