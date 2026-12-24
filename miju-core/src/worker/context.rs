@@ -97,6 +97,10 @@ pub struct WorkerContext {
     #[cfg(not(feature = "task-context"))]
     tasks: Arc<AtomicUsize>,
 
+    /// Cancels this run's tasks, which have no context of their own.
+    #[cfg(not(feature = "task-context"))]
+    killed: Arc<Mutex<Shutdown>>,
+
     instant: Instant,
     restarts: Arc<AtomicUsize>,
 }
@@ -133,6 +137,8 @@ impl WorkerContext {
             is_ready: Default::default(),
             backend_maintenance: Default::default(),
             tasks: Default::default(),
+            #[cfg(not(feature = "task-context"))]
+            killed: Default::default(),
             instant: Instant::now(),
             restarts: Default::default(),
         }
@@ -170,6 +176,10 @@ impl WorkerContext {
         #[cfg(feature = "task-context")]
         self.cleanup()
             .map_err(|e| WorkerError::StateError(WorkerStateError::InvalidState(e.to_string())))?;
+        #[cfg(not(feature = "task-context"))]
+        {
+            *self.killed.lock().unwrap() = Shutdown::new();
+        }
         self.restarts.fetch_add(1, Ordering::SeqCst);
         info!("Worker {} restarted", self.name());
         self.wake();
@@ -460,6 +470,12 @@ impl WorkerContext {
         Ok(())
     }
 
+    /// The signal that [`kill`](Self::kill) sends to the current run's tasks.
+    #[cfg(not(feature = "task-context"))]
+    pub(super) fn kill_signal(&self) -> Shutdown {
+        self.killed.lock().unwrap().clone()
+    }
+
     /// Cancel a specific task execution, if it is still tracked by this worker.
     #[cfg(feature = "task-context")]
     pub fn cancel_task(&self, context: &TaskContext) -> Result<(), TaskStateError> {
@@ -557,7 +573,7 @@ impl WorkerContext {
         self.restarts.load(Ordering::SeqCst)
     }
 
-    /// This forces a shutting down worker to exit.
+    /// This forces a shutting down worker to exit by cancelling its running tasks.
     /// Tasks that are already cancelled or complete do not prevent cancelling the remaining tasks.
     pub fn kill(&mut self) -> Result<(), WorkerError> {
         if !self.is_shutting_down() {
@@ -580,6 +596,8 @@ impl WorkerContext {
                 }
             }
         }
+        #[cfg(not(feature = "task-context"))]
+        self.kill_signal().start_shutdown();
         self.state
             .store(InnerWorkerState::Terminated, Ordering::SeqCst);
         self.wake();
