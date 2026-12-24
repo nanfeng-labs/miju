@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): end every Shared handle when its backend ends ([#181](https://github.com/nanfeng-labs/miju/pull/181))
 - fix(core): keep a stop that races with start, pause or resume ([#180](https://github.com/nanfeng-labs/miju/pull/180))
 - fix(core): fetch again when a notification arrives during a fetch ([#179](https://github.com/nanfeng-labs/miju/pull/179))
 - fix(ci): handle Dependabot updates ([#178](https://github.com/nanfeng-labs/miju/pull/178))
