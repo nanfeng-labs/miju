@@ -371,9 +371,11 @@ where
                 },
 
                 State::Ready => {
-                    let heartbeat_due = Pin::new(self.heartbeat_timer.as_mut().unwrap())
-                        .poll(cx)
-                        .is_ready();
+                    // poll_close can finish a registration without arming the timer.
+                    let timer = self
+                        .heartbeat_timer
+                        .get_or_insert_with(|| Delay::new(heartbeat_interval));
+                    let heartbeat_due = Pin::new(timer).poll(cx).is_ready();
 
                     trace!(
                         heartbeat_due,
@@ -563,6 +565,10 @@ where
                 }
             }
             match &mut self.state {
+                // Nothing to wind down. Another worker sharing this driver still has
+                // to register before it fetches.
+                State::NotBootstrapped => return Poll::Ready(Ok(())),
+
                 // Let any in-flight future finish before we start forcing drains
                 State::RegisterWorker(fut) | State::HeartBeat(fut) => {
                     poll_fut_or_return!(fut, cx, self.state);
@@ -1483,6 +1489,43 @@ mod tests {
             independent.poll_ready(&mut cx),
             Poll::Ready(Err(_))
         ));
+    }
+
+    fn assert_next_worker_fetches(provider: &Provider, driver: &mut Persisted<Provider>) {
+        let batch = vec![task(7)];
+        provider.0.lock().unwrap().batches.push_back(batch);
+        let worker = WorkerContext::new("next");
+        ready(driver, &worker);
+        let next = driver.poll_next(&mut Context::from_waker(noop_waker_ref()), &worker);
+        assert!(matches!(next, Poll::Ready(Some(Ok(task))) if task.args == 7));
+        assert_eq!(provider.0.lock().unwrap().calls, ["register", "fetch"]);
+    }
+
+    #[test]
+    fn closing_before_registration_leaves_registration_to_the_next_worker() {
+        let (provider, mut driver, worker) = fixture();
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(matches!(
+            driver.poll_close(&mut cx, &worker),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(driver.state(), State::NotBootstrapped));
+        assert_next_worker_fetches(&provider, &mut driver);
+    }
+
+    #[test]
+    fn closing_during_registration_leaves_the_driver_ready_for_the_next_worker() {
+        let (provider, mut driver, worker) = fixture();
+        let gate = provider.gate("register");
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(driver.poll_ready(&mut cx, &worker, HEARTBEAT).is_pending());
+        assert!(driver.poll_close(&mut cx, &worker).is_pending());
+        gate.send(()).unwrap();
+        assert!(matches!(
+            driver.poll_close(&mut cx, &worker),
+            Poll::Ready(Ok(()))
+        ));
+        assert_next_worker_fetches(&provider, &mut driver);
     }
 
     #[test]
