@@ -720,7 +720,7 @@ mod composition_tests {
         let mut cx = Context::from_waker(noop_waker_ref());
         assert_eq!(
             strategy.poll_drive(&mut cx, &poll_strategy::PollSnapshot::new()),
-            Poll::Ready(Some(()))
+            Poll::Ready(None)
         );
         strategy.on_poll(&poll_strategy::PollSnapshot::new());
         assert!(snapshots.lock().unwrap().is_empty());
