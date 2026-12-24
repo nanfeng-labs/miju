@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(workflow)!: run each graph join once, after its dependencies ([#184](https://github.com/nanfeng-labs/miju/pull/184))
 - fix(workflow): keep filter\_map values that serialize to null ([#183](https://github.com/nanfeng-labs/miju/pull/183))
 - fix(core): apply the Monitor terminator to every shutdown ([#182](https://github.com/nanfeng-labs/miju/pull/182))
 - fix(core): end every Shared handle when its backend ends ([#181](https://github.com/nanfeng-labs/miju/pull/181))

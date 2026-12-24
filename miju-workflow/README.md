@@ -356,40 +356,40 @@ also selects the most recently registered node when names repeat.
 
 ### Graph execution
 
-The diagram follows a simple diamond, `A → B, C → D`, with valid dependency
-mappings, predecessor indices `B = 1` and `C = 2`, and backend result storage.
-Arrows into a node represent queued tasks; a call targeting a join does not
-necessarily execute its handler.
+The diagram follows a simple diamond, `A → B, C → D`, with B finishing before C.
+Arrows into a node represent queued tasks. D is a join: it depends on several
+nodes, so its predecessors enqueue checks of its dependencies rather than D itself.
 
 ```mermaid
 flowchart LR
-    a["A · execute entry node<br/>Assign IDs and enqueue B and C<br/>Return FanOut"] -->|Branch task B| b["B · predecessor index 1<br/>Execute and enqueue a task for D<br/>Return EnqueuedNext"]
-    a -->|Branch task C| c["C · predecessor index 2<br/>Execute and enqueue a task for D<br/>Return EnqueuedNext"]
-    b -->|D call: prev_node = B| skip["Non-designated join call<br/>Return WaitingForDependencies<br/>Skip D · no automatic requeue"]
-    c -->|D call: prev_node = C| join["Designated join call<br/>C has the largest predecessor index<br/>Use recorded dependency IDs<br/>Wait for successful results"]
+    a["A · execute entry node<br/>Assign the task IDs of B, C and D<br/>Enqueue B and C · return FanOut"] -->|Branch task B| b["B · execute<br/>Enqueue a check of D<br/>Return EnqueuedNext"]
+    a -->|Branch task C| c["C · execute<br/>Enqueue a check of D<br/>Return EnqueuedNext"]
+    b -->|Check: prev_node = B| first["B is done, C is not<br/>Return WaitingForDependencies<br/>Skip D"]
+    c -->|Check: prev_node = C| enqueue["B and C are done<br/>Enqueue D under its assigned ID<br/>Return WaitingForDependencies"]
     b -.->|Stored by backend integration| results[("Task results for B and C<br/>WaitForCompletion")]
     c -.->|Stored by backend integration| results
-    results -.->|Done · successful result · valid response type| join
-    join -->|Combine values in incoming-edge insertion order| d["Call the handler for D<br/>D is a terminal node<br/>Return Complete"]
+    results -.->|check_status| first
+    results -.->|check_status| enqueue
+    enqueue -->|D: idempotency key| d["Combine values in incoming-edge insertion order<br/>Call the handler for D<br/>Return Complete"]
     classDef source fill:#eff6ff,stroke:#3b82f6,color:#172554
     classDef action fill:#ecfdf5,stroke:#10b981,color:#064e3b
     classDef outcome fill:#f5f3ff,stroke:#8b5cf6,color:#2e1065
     class a,results source
-    class b,c,join,d action
-    class skip outcome
+    class b,c,enqueue,d action
+    class first outcome
 ```
 
-A returns `FanOut` after submitting B and C. Each branch submits its own
-continuation targeting D and returns `EnqueuedNext`. The predecessor with the
-largest node index determines the designated join call, regardless of which
-branch finishes first. The non-designated call returns
-`WaitingForDependencies` without executing D or automatically requeuing itself.
+A returns `FanOut` after submitting B and C. Each branch enqueues one check of D
+and returns `EnqueuedNext`. A check first waits until its own predecessor's result
+is stored, then looks up the others. If one is unfinished, that dependency's own
+check comes later, so this one returns `WaitingForDependencies` and ends. The check
+that finds every dependency done enqueues D. When several checks do, they enqueue
+the same task ID and idempotency key, and the backend keeps one task.
 
-The designated call uses recorded dependency IDs to obtain successful stored
-results with `Done` status and a supported response type. It supplies their
-values to D in incoming-edge insertion order. D's `Complete` response describes
-that terminal node; it is not a general guarantee that an entire graph has
-finished. The result requirements and execution limits below also apply.
+D therefore never occupies a worker while a dependency is still queued. It
+receives the stored values in incoming-edge insertion order. D's `Complete`
+response describes that terminal node; it is not a general guarantee that an
+entire graph has finished.
 
 Passing a `GraphFlow` to `WorkerBuilder::build` converts it through
 `IntoWorkerService` into a `graph::RootGraphService`. Conversion validates cycles
@@ -444,16 +444,26 @@ Each node call reports one scheduling outcome:
 | `EntryFanOut` | Initial inputs have been enqueued for the entry nodes. |
 | `FanOut` | Several successors were enqueued; includes this node's result and their IDs. |
 | `EnqueuedNext` | One successor was enqueued; includes this node's result. |
-| `WaitingForDependencies` | This call did not execute the fan-in node or requeue itself. |
+| `WaitingForDependencies` | This call checked a join without executing it; lists the dependencies not yet done. If none are listed, it enqueued the join. |
 | `Complete` | A terminal node finished; includes its result. |
 
 These responses do not certify completion of an entire graph. In particular,
-waiting for the root task's result does not wait for all branches. At a fan-in,
-the predecessor with the greatest node index waits for all recorded dependency
-IDs. Other predecessors return `WaitingForDependencies`. Successful dependency
-results must have `Done` status and contain `FanOut`, `EnqueuedNext` or `Complete`;
-their values are supplied in incoming edge insertion order. The backend must
-store these responses and implement `WaitForCompletion<GraphNodeResponse>`.
+waiting for the root task's result does not wait for all branches. Dependency
+results must have `Done` status and contain `FanOut`, `EnqueuedNext` or `Complete`.
+If a dependency failed, each check that sees it returns `DependencyTaskFailed` and
+the join does not run, so a wait for the join's task ID needs its own deadline.
+
+Joins place these requirements on the backend:
+
+- It stores every response and implements `WaitForCompletion<GraphNodeResponse>`.
+  `check_status` returns the results stored so far, including any stored before
+  the call started, and reports a failed task as a result with `Failed` status.
+- It drops a task whose `idempotency_key` it already accepted. Otherwise a join
+  whose dependencies finish together can run more than once.
+- It keeps results until the whole graph has finished.
+- It stores a result within ten seconds of the node returning. Worker middleware
+  you add runs before the result is stored and counts towards that limit. A check
+  that waits longer fails with `MissingTaskIdResult`; retrying it is safe.
 
 A task without graph context fields starts at the sole entry node, regardless
 of node registration order. If any graph context field is present, extraction
@@ -465,20 +475,28 @@ The root service clones node services for each call and waits for the selected
 node to be ready before invoking it. Clone-local mutable state does not persist
 between calls. New tasks copy graph metadata but omit arbitrary application data
 and unrelated metadata.
-Fan-out records fresh IDs for newly enqueued nodes and, when available, the
-fanning-out node's own task ID, and retains other mappings. Each continuation
-into a join records the current predecessor's task ID when available. Other
-single-edge continuations retain their existing mapping behavior, and
-independently extended branches do not merge them. Fan-out increments the position
-twice, and completed-node sets are not updated. Do not rely on those fields as a
-complete execution history or assume joins across longer branches are fully
-supported.
 
-Dependency waits have no timeout. Missing mappings can return a waiting response
-without scheduling another attempt, and backend errors are collected only after
-the result stream ends. Enqueueing several successors has no rollback on partial
-failure, and retries can repeat handler effects or enqueue duplicate work.
-Nested workflow composition is not available yet.
+Starting an execution, at an entry node or through `push_node`, assigns task IDs
+to its joins and to the nodes that joins directly depend on. Every task of the
+execution carries those IDs, so metadata grows with the number of joins. Other
+nodes get a fresh ID when they are enqueued. Fan-out and continuations into a join
+also record the current node's own task ID. Fan-out increments the position twice,
+and completed-node sets are not updated. Do not rely on those fields as a complete
+execution history. If you build a `GraphFlowContext` with dependency task IDs
+yourself, include the join's own ID, or its checks fail with
+`MissingIncomingTaskId`.
+
+Every check reads the results of the dependencies, so large results are expensive
+in a join of many branches; pass references to large data instead. Enqueueing
+several successors has no rollback on partial failure. Retrying a node repeats its
+handler's effects but does not run its joins again; running the entry node again
+starts another execution. To send a failed task again, keep its task ID and use a
+new idempotency key, or a backend may drop it as a duplicate. Nested workflow
+composition is not available yet.
+
+Graph tasks queued by miju-workflow 0.3 follow a different join protocol. Let them
+finish before upgrading, and do not run both versions on one queue: a join can run
+twice or report a missing dependency.
 
 ### Graph data types
 
@@ -728,9 +746,9 @@ for an entry task does not wait for all subsequent steps; inspect
 `check_status` returns only results currently stored and omits missing IDs.
 
 Handler errors and output serialization errors are returned as stream errors;
-`check_status` fails if a requested stored task failed. A successful value that
-cannot be decoded into the requested output type instead produces an error
-inside `TaskResult.result`.
+`check_status` instead returns the error inside `TaskResult.result`, next to the
+other requested results. A successful value that cannot be decoded into the
+requested output type also produces an error inside `TaskResult.result`.
 
 Results are process-local, unbounded, and retained after being read. There is no
 persistence or automatic eviction. Wait streams own independent registrations
@@ -757,9 +775,11 @@ compatible backend. Each call generates an ID and enqueues one task:
 Inputs may differ from the backend's configured argument type, which supports
 later steps accepting a different type. These helpers do not inspect a workflow
 or validate indices, input types or entry counts. `push_node` leaves the previous
-node and dependency IDs empty; it cannot resume a fan-in or restore existing
-execution progress. `start_fan_out` encodes according to the input type rather
-than graph topology. See the [sink module](sink) for a runnable multi-entry example.
+node and dependency IDs empty and starts a separate execution at that node; it
+does not restore existing progress. A join that also depends on a node outside
+that execution fails with `MissingIncomingTaskId`. `start_fan_out` encodes
+according to the input type rather than graph topology. See the
+[sink module](sink) for a runnable multi-entry example.
 
 For byte-based JSON, a single tuple node with two or more fields needs the graph
 tuple layout from `start_fan_out`. A single vector node instead expects ordinary

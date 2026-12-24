@@ -261,29 +261,30 @@ DOT 导出直接插入标签，不进行转义。重复名称会保留所有节�
 
 ### 图执行
 
-下图展示简单菱形依赖 `A → B、C → D` 的成功路径，假定图上下文和依赖任务 ID 完整，且后端集成保存节点执行结果。B、C 的节点索引分别为 1、2。
+下图展示简单菱形依赖 `A → B、C → D`，其中 B 先于 C 完成。指向节点的箭头表示队列任务。D 是汇合节点：它依赖多个节点，因此前驱入队的是对其依赖的检查，而不是 D 本身。
 
 ```mermaid
 flowchart LR
-    a["A · 执行入口节点<br/>为 B、C 分配任务 ID 并入队<br/>返回 FanOut"] -->|分支任务 B| b["B · 前驱索引 1<br/>执行后提交发往 D 的任务<br/>返回 EnqueuedNext"]
-    a -->|分支任务 C| c["C · 前驱索引 2<br/>执行后提交发往 D 的任务<br/>返回 EnqueuedNext"]
-    b -->|D 调用：prev_node = B| skip["非指定汇合调用<br/>返回 WaitingForDependencies<br/>不执行 D · 不自动重新入队"]
-    c -->|D 调用：prev_node = C| join["指定汇合调用<br/>C 为索引最大的前驱<br/>依据记录的依赖 ID<br/>等待成功结果"]
+    a["A · 执行入口节点<br/>分配 B、C、D 的任务 ID<br/>将 B、C 入队 · 返回 FanOut"] -->|分支任务 B| b["B · 执行<br/>将 D 的检查入队<br/>返回 EnqueuedNext"]
+    a -->|分支任务 C| c["C · 执行<br/>将 D 的检查入队<br/>返回 EnqueuedNext"]
+    b -->|检查：prev_node = B| first["B 已完成，C 未完成<br/>返回 WaitingForDependencies<br/>不执行 D"]
+    c -->|检查：prev_node = C| enqueue["B、C 均已完成<br/>以预先分配的 ID 将 D 入队<br/>返回 WaitingForDependencies"]
     b -.->|由后端集成保存| results[("B、C 的任务结果<br/>WaitForCompletion")]
     c -.->|由后端集成保存| results
-    results -.->|Done · 结果成功 · 响应类型有效| join
-    join -->|按入边插入顺序组合结果值| d["调用 D 的 Handler<br/>D 为终点节点<br/>返回 Complete"]
+    results -.->|check_status| first
+    results -.->|check_status| enqueue
+    enqueue -->|D：幂等键| d["按入边插入顺序组合结果值<br/>调用 D 的处理器<br/>返回 Complete"]
     classDef source fill:#eff6ff,stroke:#3b82f6,color:#172554
     classDef action fill:#ecfdf5,stroke:#10b981,color:#064e3b
     classDef outcome fill:#f5f3ff,stroke:#8b5cf6,color:#2e1065
     class a,results source
-    class b,c,join,d action
-    class skip outcome
+    class b,c,enqueue,d action
+    class first outcome
 ```
 
-A 为两个分支入队后返回 `FanOut`；B、C 各自向 D 提交后续任务，并返回 `EnqueuedNext`。来自索引最大前驱 C 的 D 调用负责等待依赖结果，与分支完成先后无关；来自 B 的调用返回 `WaitingForDependencies`，不执行 D，也不自动重新入队。
+A 为两个分支入队后返回 `FanOut`；每个分支各将一次 D 的检查入队，并返回 `EnqueuedNext`。检查先等待自身前驱的结果存入，再查询其他依赖。如有依赖未完成，该依赖自己的检查会在之后到来，因此本次检查返回 `WaitingForDependencies` 并结束。发现所有依赖均已完成的检查将 D 入队；如果有多个检查同时发现，它们使用相同的任务 ID 和幂等键，后端只保留一个任务。
 
-指定汇合调用要求依赖结果为 `Done`、结果为 `Ok` 且响应类型有效，再按入边插入顺序组合输入。D 的 `Complete` 表示该终点节点完成，不是整个工作流的完成保证。
+因此，依赖仍在排队时，D 不会占用 worker。D 按入边插入顺序接收已存储的结果值。D 的 `Complete` 表示该终点节点完成，不是整个工作流的完成保证。
 
 将 `GraphFlow` 传给 `WorkerBuilder::build`，会通过 `IntoWorkerService` 将其转换为 `graph::RootGraphService`。转换会验证环，验证失败时 panic；可先调用 `graph.validate()` 处理错误。图服务直接接收紧凑表示任务。内存 worker 使用 `InMemoryWorkflow<Vec<u8>>`；`WorkflowSink::push_start` 负责编码入口输入：
 
@@ -325,16 +326,27 @@ Worker 后端配置的参数类型必须匹配其紧凑任务类型。对已编�
 | `EntryFanOut` | 初始输入已为入口节点入队。 |
 | `FanOut` | 多个后续节点已入队；包含当前节点的结果及后续任务 ID。 |
 | `EnqueuedNext` | 一个后续节点已入队；包含当前节点的结果。 |
-| `WaitingForDependencies` | 本次调用没有执行汇合节点，也没有将自身重新入队。 |
+| `WaitingForDependencies` | 本次调用检查了汇合节点但没有执行它；列出尚未完成的依赖。列表为空表示已将汇合节点入队。 |
 | `Complete` | 终止节点已完成；包含其结果。 |
 
-这些响应不证明整张图已经完成。特别是，等待根任务的结果不会等待所有分支。在汇合处，节点索引最大的前驱等待所有已记录依赖 ID 的结果；其他前驱返回 `WaitingForDependencies`。成功依赖结果必须具有 `Done` 状态，并包含 `FanOut`、`EnqueuedNext` 或 `Complete`；其值按入边插入顺序提供。后端必须存储这些响应，并实现 `WaitForCompletion<GraphNodeResponse>`。
+这些响应不证明整张图已经完成。特别是，等待根任务的结果不会等待所有分支。依赖结果必须具有 `Done` 状态，并包含 `FanOut`、`EnqueuedNext` 或 `Complete`。如果某个依赖失败，每个看到它的检查都返回 `DependencyTaskFailed`，汇合节点不会执行；因此等待汇合节点的任务 ID 时，调用方需要自行设置期限。
+
+汇合对后端有以下要求：
+
+- 存储每个响应，并实现 `WaitForCompletion<GraphNodeResponse>`。`check_status` 返回目前已存储的结果，包括调用开始前存入的全部结果，并以 `Failed` 状态的结果报告失败的任务。
+- 丢弃 `idempotency_key` 已被接受过的任务。否则，当依赖同时完成时，汇合节点可能执行多次。
+- 将结果保留到整张图完成。
+- 在节点返回后十秒内存入结果。用户添加的 worker 中间件在结果存入前执行，也计入该时限。等待更久的检查以 `MissingTaskIdResult` 失败；重试该检查是安全的。
 
 不含图上下文字段的任务从唯一入口节点开始，与节点注册顺序无关。如果存在任何图上下文字段，提取错误会直接返回，不会启动新的入口任务。节点索引必须能放入 `u32`；进度位置仍为 `usize`。初始任务应使用新的元数据。
 
-根服务每次调用都会克隆节点服务，并在调用所选节点前等待其就绪。克隆实例中的局部可变状态不会跨调用保留。新任务复制图元数据，但省略任意应用数据和无关元数据。分发为新入队节点记录新 ID，并保留其他映射。进入汇合节点的每个后续任务会在可用时记录当前前驱任务的 ID。其他后续任务沿用既有映射行为，独立扩展的分支不会合并映射。分发会将位置增加两次，而已完成节点集合不会更新。不要将这些字段视为完整执行历史，也不要假定较长分支之间的汇合已获得完整支持。
+根服务每次调用都会克隆节点服务，并在调用所选节点前等待其就绪。克隆实例中的局部可变状态不会跨调用保留。新任务复制图元数据，但省略任意应用数据和无关元数据。
 
-依赖等待没有超时。映射缺失可能返回等待响应，而不调度下一次尝试；后端错误只在结果流结束后统一收集。多个后续任务入队发生部分失败时没有回滚，重试可能重复处理器副作用或将重复任务入队。目前尚不支持嵌套工作流组合。
+从入口节点或通过 `push_node` 开始一次执行时，会为其中的汇合节点及其直接依赖的节点分配任务 ID。该次执行的每个任务都携带这些 ID，因此元数据随汇合节点数量增长。其他节点在入队时获得新 ID。分发以及进入汇合节点的后续任务还会记录当前节点自身的任务 ID。分发会将位置增加两次，而已完成节点集合不会更新。不要将这些字段视为完整执行历史。自行构造包含依赖任务 ID 的 `GraphFlowContext` 时，还应包含汇合节点自身的 ID，否则其检查以 `MissingIncomingTaskId` 失败。
+
+每次检查都会读取依赖的结果，因此分支很多且结果很大时，汇合的开销较高；此时应传递大数据的引用。多个后续任务入队发生部分失败时没有回滚。重试节点会重复其处理器的副作用，但不会再次执行其汇合节点；再次运行入口节点则开始另一次执行。重新发送失败的任务时，应保留其任务 ID 并使用新的幂等键，否则后端可能将其视为重复而丢弃。目前尚不支持嵌套工作流组合。
+
+miju-workflow 0.3 入队的图任务使用不同的汇合协议。升级前应等待它们全部完成，且不要让两个版本处理同一队列：否则汇合节点可能执行两次，或报告缺少依赖。
 
 ### 图数据类型
 
@@ -487,7 +499,7 @@ for (delivery, expected) in receipt.deliveries.iter().zip([Decision::Handled(300
 
 `wait_for` 产出所请求 ID 的结果，并在每个唯一请求 ID 都被观察到后结束。重复 ID 对每个任务只产出一个结果。等待入口任务不会等待所有后续步骤；可检查 `StepResponse.next_task_id` 获取后续任务，包括 fold 最后的 `GoTo::Break` 和 repeater 在迭代之间的 `GoTo::Break`。`check_status` 只返回当前已存储的结果，省略缺失的 ID。
 
-处理器错误和输出序列化错误以流错误返回；如果请求的已存储任务失败，`check_status` 会失败。成功值无法解码为请求的输出类型时，则在 `TaskResult.result` 中产生错误。
+处理器错误和输出序列化错误以流错误返回；`check_status` 则在 `TaskResult.result` 中返回该错误，与其他请求的结果一并返回。成功值无法解码为请求的输出类型时，同样在 `TaskResult.result` 中产生错误。
 
 结果仅保存在进程内，没有容量上限，读取后仍然保留。不提供持久化或自动淘汰。等待流各自拥有独立的注册记录，并在被丢弃时移除这些记录。向已关闭通道发送失败后，再次使用内存 sink 也可能 panic，因为底层错误映射器会在第一次失败时被消耗。
 
@@ -504,7 +516,7 @@ for (delivery, expected) in receipt.deliveries.iter().zip([Decision::Handled(300
 | `push_step(args, index)` | 普通后端 codec | 指定的顺序步骤索引。 |
 | `push_node(args, index)` | 普通后端 codec | 以生成的任务 ID 为根的新图上下文。 |
 
-输入可以不同于后端配置的参数类型，从而支持后续步骤接收不同类型。这些辅助方法不会检查工作流，也不会验证索引、输入类型或入口数量。`push_node` 将前驱节点和依赖 ID 留空，不能恢复汇合节点或已有执行进度。`start_fan_out` 根据输入类型而非图拓扑进行编码。可运行的多入口示例见 [sink 模块](sink)。
+输入可以不同于后端配置的参数类型，从而支持后续步骤接收不同类型。这些辅助方法不会检查工作流，也不会验证索引、输入类型或入口数量。`push_node` 将前驱节点和依赖 ID 留空，从该节点开始一次独立的执行，不会恢复已有执行进度。如果某个汇合节点还依赖该次执行之外的节点，则以 `MissingIncomingTaskId` 失败。`start_fan_out` 根据输入类型而非图拓扑进行编码。可运行的多入口示例见 [sink 模块](sink)。
 
 使用字节形式的 JSON 时，具有两个或更多字段的单个元组节点需要 `start_fan_out` 提供的图元组布局。单个向量节点则要求 `push_start` 的普通 codec 编码；图向量编码用于分别编码的入口输入。现有 `GraphCodec` 的单元素及集合限制仍然适用。
 
