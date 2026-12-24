@@ -35,6 +35,7 @@ impl<A: Adapter + Unpin, Args: Unpin> Sink<Task<Value>> for FileStorage<Args, A>
             ctx: item.metadata().clone(),
             args: item.args,
             result: None,
+            null_result: false,
             idempotency_key,
         };
         let this = self.get_mut();

@@ -11,6 +11,10 @@ pub struct RawTask {
     pub(super) args: serde_json::Value,
     pub(super) ctx: MetadataStore,
     pub(super) result: Option<serde_json::Value>,
+    /// Marks a stored `null` result, which a self-describing format otherwise
+    /// writes exactly like a missing one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) null_result: bool,
     pub(super) idempotency_key: Option<String>,
 }
 
