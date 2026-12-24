@@ -36,6 +36,7 @@ impl<A: Adapter + Unpin, Args: Unpin> Sink<Task<Value>> for FileStorage<Args, A>
             args: item.args,
             result: None,
             idempotency_key,
+            attempt: 0,
         };
         let this = self.get_mut();
         let mut entries = this

@@ -80,6 +80,10 @@ as strings, and stores it like `set_result` using the internal line identifier.
 - `check_status` omits unknown IDs, reports records without results as `Pending`,
   and classifies stored successful or failed results as `Done` or `Failed`.
   These states do not track the worker's live `Running` state.
+- Both report the attempt count that the worker's acknowledgement stored with the
+  result. It is 0 for a pending task, for a result attached with `set_result`
+  alone or stored by an older version, and after reopening a CSV file without a
+  `result_v1` column.
 
 Memory updates precede flushing. A result can remain visible even if its file
 write fails, so finding a result does not establish successful file persistence.
@@ -97,10 +101,14 @@ when the last storage clone is dropped.
 ### CSV result format and compatibility
 
 New CSV files store each result in a fixed `result_v1` column: hexadecimal UTF-8
-JSON containing an empty array for a pending task or a one-element array for a
-stored result. This preserves result types and keeps successful, failed and
-pending records distinct across rewrites and reopening. Invalid encoded cells
-return an error. Older versions of this crate cannot read these result cells.
+JSON containing an empty array for a pending task, or an array with the stored
+result followed by its attempt count if that is known. This preserves result
+types and keeps successful, failed and pending records distinct across rewrites
+and reopening. Invalid encoded cells return an error. Older versions of this
+crate cannot read these result cells. Version 0.3.0 reads cells without an
+attempt count, but fails to open a file that has one and leaves the file
+unchanged. Upgrade every reader and writer of a file before a worker of a newer
+version stores results in it.
 Existing CSV files without this column retain their legacy read/write format;
 they are not upgraded, and their known result-recovery limitations remain.
 

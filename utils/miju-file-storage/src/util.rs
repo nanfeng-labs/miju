@@ -12,6 +12,14 @@ pub struct RawTask {
     pub(super) ctx: MetadataStore,
     pub(super) result: Option<serde_json::Value>,
     pub(super) idempotency_key: Option<String>,
+    /// The attempts made when the result was stored, or 0 if they are unknown.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) attempt: usize,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // The signature that serde calls.
+fn is_zero(attempt: &usize) -> bool {
+    *attempt == 0
 }
 
 /// Flattens a `serde_json::Value` into a `BTreeMap<String, String>`.
