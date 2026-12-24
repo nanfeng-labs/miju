@@ -19,6 +19,7 @@ use std::{
     fmt::Debug,
     ops::{Deref, DerefMut},
     pin::Pin,
+    sync::{Arc, RwLock},
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -90,12 +91,20 @@ pub trait Persistence: Clone + Send + 'static {
 ///
 /// Storage integrations delegate backend polling to this driver and use its
 /// event layer to connect task execution to persistence.
+///
+/// The driver registers the first worker that polls it and uses that worker's name
+/// in every provider call. Workers that share one driver, for example through
+/// [`Shared`](crate::backend::ext::shared::Shared), therefore appear to the
+/// provider as one worker: its name claims their tasks, handles their events, and
+/// stays alive for as long as any of them polls the driver.
 #[derive(Debug)]
 pub struct Persisted<P>
 where
     P: Persistence,
 {
     inner: P,
+    // The name the provider knows; workers sharing the driver all act under it.
+    registered: Option<Arc<RwLock<String>>>,
     state: State<Task<P::Compact>, P::Error>,
     // Park only Buffered/Fetch while the active state drives maintenance.
     suspended_state: Option<State<Task<P::Compact>, P::Error>>,
@@ -117,6 +126,7 @@ where
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            registered: None,
             state: State::NotBootstrapped,
             suspended_state: None,
             fetched_empty: false,
@@ -150,6 +160,18 @@ where
     }
 }
 
+/// The context for a provider call: the polling worker under the registered name.
+fn provider_worker(
+    registered: Option<&Arc<RwLock<String>>>,
+    polling: &WorkerContext,
+) -> WorkerContext {
+    let mut worker = polling.clone();
+    if let Some(name) = registered {
+        worker.name = name.clone();
+    }
+    worker
+}
+
 macro_rules! poll_fut_or_return {
     ($fut:expr, $cx:expr, $state:expr) => {
         match $fut.poll_unpin($cx) {
@@ -176,6 +198,7 @@ where
     pub fn new(inner: P) -> Self {
         Self {
             inner,
+            registered: None,
             heartbeat_timer: None,
             receiver: None,
             dead_events: None,
@@ -327,7 +350,9 @@ where
                 State::NotBootstrapped => {
                     debug!("poll_ready: NotBootstrapped -> registering worker");
                     let mut provider = self.inner.clone();
-                    let worker = worker.clone();
+                    // A copy, because a monitor renames the contexts of a worker it restarts.
+                    self.registered = Some(Arc::new(RwLock::new(worker.name())));
+                    let worker = provider_worker(self.registered.as_ref(), worker);
                     let fut = async move {
                         provider.register(&worker).await?;
                         Ok(())
@@ -384,7 +409,7 @@ where
                     if heartbeat_due {
                         debug!("poll_ready: heartbeat due -> dispatching HeartBeat future");
                         let mut provider = self.inner.clone();
-                        let worker = worker.clone();
+                        let worker = provider_worker(self.registered.as_ref(), worker);
                         let fut = async move {
                             provider.heartbeat(&worker).await?;
                             Ok(())
@@ -399,7 +424,7 @@ where
                             "poll_ready: draining events -> dispatching ProcessEvents future"
                         );
                         let mut provider = self.inner.clone();
-                        let worker = worker.clone();
+                        let worker = provider_worker(self.registered.as_ref(), worker);
                         let fut = async move { provider.handle_events(events, &worker).await };
                         self.state = State::ProcessEvents(fut.boxed().into());
                         continue;
@@ -423,7 +448,7 @@ where
                             "poll_ready: Dead -> handling events of dispatched requests"
                         );
                         let mut provider = self.inner.clone();
-                        let worker = worker.clone();
+                        let worker = provider_worker(self.registered.as_ref(), worker);
                         let fut = async move { provider.handle_events(events, &worker).await };
                         self.dead_events = Some(fut.boxed().into());
                         continue;
@@ -474,7 +499,7 @@ where
                 State::Ready => {
                     trace!("poll_next: State::Ready -> dispatching Fetch future");
                     let mut provider = self.inner.clone();
-                    let worker = worker.clone();
+                    let worker = provider_worker(self.registered.as_ref(), worker);
                     let fut = async move { provider.fetch_next(&worker).await };
                     self.state = State::Fetch(fut.boxed().into());
                 }
@@ -585,7 +610,7 @@ where
 
                 State::Buffered(remaining) => {
                     let mut provider = self.inner.clone();
-                    let worker = worker.clone();
+                    let worker = provider_worker(self.registered.as_ref(), worker);
 
                     if !remaining.is_empty() {
                         debug!(
@@ -603,7 +628,7 @@ where
 
                 State::Ready => {
                     let mut provider = self.inner.clone();
-                    let worker = worker.clone();
+                    let worker = provider_worker(self.registered.as_ref(), worker);
 
                     if let Some(events) = self.try_drain_events(cx) {
                         debug!(
