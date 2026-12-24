@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): fetch again when a notification arrives during a fetch ([#179](https://github.com/nanfeng-labs/miju/pull/179))
 - fix(ci): handle Dependabot updates ([#178](https://github.com/nanfeng-labs/miju/pull/178))
 - fix(core): park an idle Persisted worker after an empty asynchronous fetch ([#172](https://github.com/nanfeng-labs/miju/pull/172))
 - fix(core): keep stream and future poll strategies waking after each event ([#171](https://github.com/nanfeng-labs/miju/pull/171))

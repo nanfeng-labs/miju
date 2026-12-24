@@ -90,6 +90,9 @@ pub struct WorkerContext {
     pub(super) is_ready: Arc<AtomicBool>,
     // Persisted's event receiver must run while already-dispatched sends drain.
     pub(crate) backend_maintenance: Arc<AtomicBool>,
+    // How often this worker was asked to look for tasks. Clones share the counter, so
+    // it also tells the workers of a shared backend apart.
+    pub(crate) poll_requests: Arc<AtomicUsize>,
     service: Arc<String>,
     #[cfg(feature = "task-context")]
     tasks: Arc<dashmap::DashMap<TaskId, TaskContext>>,
@@ -132,6 +135,7 @@ impl WorkerContext {
             })),
             is_ready: Default::default(),
             backend_maintenance: Default::default(),
+            poll_requests: Default::default(),
             tasks: Default::default(),
             instant: Instant::now(),
             restarts: Default::default(),
@@ -422,6 +426,11 @@ impl WorkerContext {
                 *guard = Some(cx.waker().clone());
             }
         }
+    }
+
+    /// Asks for a fetch that starts after this call, even if one is running already.
+    pub(crate) fn request_poll(&self) {
+        self.poll_requests.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn wake(&self) {
