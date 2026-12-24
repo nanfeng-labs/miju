@@ -163,6 +163,11 @@ macro_rules! poll_fut_or_return {
     };
 }
 
+/// The event channel's buffer size for a batch size, within the channel's limit.
+fn event_capacity(batch_size: usize) -> usize {
+    batch_size.saturating_mul(4).min(usize::MAX >> 3)
+}
+
 impl<P> Persisted<P>
 where
     P: Persistence + Clone,
@@ -243,15 +248,14 @@ where
 
     /// Builds the task event layer and installs its receiver.
     ///
-    /// The channel capacity is `batch_size * 4`. Calling this again replaces
+    /// The channel capacity is `batch_size * 4`, or the largest a channel
+    /// supports if that is smaller. Calling this again replaces
     /// the receiver and disconnects services built from the previous layer.
     /// This also replaces a channel installed by [`shared_layer`](Self::shared_layer).
     /// Use `shared_layer` for repeated backend middleware initialization.
     /// Result persistence and task locking are disabled until explicitly enabled.
     pub fn layer<C>(&mut self, codec: C, batch_size: usize) -> TaskPersistLayer<C, P::Response> {
-        // The service currently emits only Lock and Complete.
-        let buffer = batch_size * 4;
-        let (tx, rx) = mpsc::channel(buffer);
+        let (tx, rx) = mpsc::channel(event_capacity(batch_size));
         self.receiver = Some(rx);
         self.shared_sender = None;
         TaskPersistLayer::new(tx, codec)
@@ -260,7 +264,7 @@ where
     /// Builds a task event layer that shares this driver's event channel.
     ///
     /// Use this in backend middleware that may be initialized by multiple workers.
-    /// The first call installs a channel with buffer size `batch_size * 4`,
+    /// The first call installs a channel sized as described for `layer`,
     /// replacing any previous [`layer`](Self::layer). Later calls reuse the
     /// channel and its buffer size, even after all returned layers are dropped.
     /// Each call uses its own codec, with result persistence and locking disabled.
@@ -273,7 +277,7 @@ where
         batch_size: usize,
     ) -> TaskPersistLayer<C, P::Response> {
         let sender = self.shared_sender.get_or_insert_with(|| {
-            let (sender, receiver) = mpsc::channel(batch_size * 4);
+            let (sender, receiver) = mpsc::channel(event_capacity(batch_size));
             self.receiver = Some(receiver);
             sender
         });
