@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): apply the Monitor terminator to every shutdown ([#182](https://github.com/nanfeng-labs/miju/pull/182))
 - fix(ci): handle Dependabot updates ([#178](https://github.com/nanfeng-labs/miju/pull/178))
 - fix(core): park an idle Persisted worker after an empty asynchronous fetch ([#172](https://github.com/nanfeng-labs/miju/pull/172))
 - fix(core): keep stream and future poll strategies waking after each event ([#171](https://github.com/nanfeng-labs/miju/pull/171))
