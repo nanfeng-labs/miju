@@ -192,7 +192,9 @@ after enqueueing, so waiting for its ID alone does not observe collection
 completion. Fan-out is not transactional: an enqueue failure can leave already
 created element tasks without a collector. Invalid element payloads return decoding errors.
 Result-stream errors, child-result errors, and malformed collected values propagate;
-collected transitions other than `GoTo::Break` are skipped.
+collected transitions other than `GoTo::Break` are skipped, except for a
+`GoTo::Next` with a null result, which records a kept value that serializes to
+null, such as `Some(())` or `Some(None)`.
 
 ### Fold collections
 
