@@ -154,12 +154,12 @@ impl WorkerContext {
 
     /// Start running the worker
     pub fn start(&mut self) -> Result<(), WorkerError> {
-        let current_state = self.state.load(Ordering::SeqCst);
-        if current_state != InnerWorkerState::Pending {
+        if !self
+            .state
+            .transition(InnerWorkerState::Pending, InnerWorkerState::Running)
+        {
             return Err(WorkerError::StateError(WorkerStateError::AlreadyStarted));
         }
-        self.state
-            .store(InnerWorkerState::Running, Ordering::SeqCst);
         self.is_ready.store(false, Ordering::SeqCst);
         info!("Worker {} started", self.name());
         self.wake();
@@ -182,10 +182,12 @@ impl WorkerContext {
 
     /// Pauses a worker, preventing any new jobs from being polled
     pub fn pause(&self) -> Result<(), WorkerError> {
-        if !self.is_running() {
+        if !self
+            .state
+            .transition(InnerWorkerState::Running, InnerWorkerState::Paused)
+        {
             return Err(WorkerError::StateError(WorkerStateError::NotRunning));
         }
-        self.state.store(InnerWorkerState::Paused, Ordering::SeqCst);
         info!("Worker {} paused", self.name());
         Ok(())
     }
@@ -198,8 +200,13 @@ impl WorkerContext {
         if self.is_shutting_down() {
             return Err(WorkerError::StateError(WorkerStateError::ShuttingDown));
         }
-        self.state
-            .store(InnerWorkerState::Running, Ordering::SeqCst);
+        // A stop that lands after the checks has already left Paused.
+        if !self
+            .state
+            .transition(InnerWorkerState::Paused, InnerWorkerState::Running)
+        {
+            return Err(WorkerError::StateError(WorkerStateError::NotPaused));
+        }
         self.wake();
         info!("Worker {} resumed", self.name());
         Ok(())
