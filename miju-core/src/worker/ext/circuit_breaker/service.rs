@@ -171,6 +171,9 @@ impl<S> CircuitBreakerService<S> {
         } = &mut *shared;
         stats.success_count += 1;
 
+        if stats.state == CircuitState::Closed {
+            stats.failure_count = 0;
+        }
         if stats.state == CircuitState::HalfOpen {
             let total_calls = stats.success_count + stats.failure_count;
             let success_rate = stats.success_count as f32 / total_calls as f32;
@@ -330,6 +333,9 @@ where
                             exhausted_since,
                         } = &mut *shared;
                         s.success_count += 1;
+                        if s.state == CircuitState::Closed {
+                            s.failure_count = 0;
+                        }
                         if s.state == CircuitState::HalfOpen {
                             let total_calls = s.success_count + s.failure_count;
                             let success_rate = s.success_count as f32 / total_calls as f32;
