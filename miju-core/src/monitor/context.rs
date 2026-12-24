@@ -102,12 +102,14 @@ impl MonitorContext {
         self.get_worker(name)?.stop()
     }
 
-    /// Wakes the worker with the given `name`.
+    /// Wakes the worker with the given `name` to look for tasks.
     ///
     /// # Errors
     /// Returns [`WorkerError`] if no worker with `name` exists.
     pub fn wake_worker(&self, name: &str) -> Result<(), WorkerError> {
-        self.get_worker(name)?.wake();
+        let worker = self.get_worker(name)?;
+        worker.request_poll();
+        worker.wake();
         Ok(())
     }
 
