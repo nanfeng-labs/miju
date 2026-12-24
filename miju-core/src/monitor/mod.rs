@@ -616,10 +616,19 @@ impl Monitor {
     }
 
     /// Handles all workers' events emitted
+    ///
+    /// Calling this again adds a handler. Each event reaches every handler, in
+    /// the order they were added.
     #[must_use]
     pub fn on_event<F: Fn(&WorkerContext, &Event) + Send + Sync + 'static>(self, f: F) -> Self {
         let _ = self.event_handler.write().map(|mut res| {
-            let _ = res.insert(Box::new(f));
+            *res = Some(match res.take() {
+                Some(current) => Box::new(move |ctx, event| {
+                    current(ctx, event);
+                    f(ctx, event);
+                }),
+                None => Box::new(f),
+            });
         });
         self
     }
