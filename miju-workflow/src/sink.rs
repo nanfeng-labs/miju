@@ -125,8 +125,9 @@ where
     /// Uses ordinary codec encoding and creates fresh [`GraphFlowContext`] with
     /// the requested node and its index as the position. The generated task ID
     /// is also the root ID. The previous node is absent, dependency/completion
-    /// sets are empty and `is_initial` is true. This cannot resume an existing
-    /// execution or supply the dependency state needed by a fan-in node.
+    /// sets are empty and `is_initial` is true, which starts a separate execution
+    /// at that node. A join that also depends on a node outside it fails, and an
+    /// existing execution cannot be resumed.
     /// Node existence and input compatibility are not checked.
     fn push_node(
         &mut self,
