@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): use one worker name for all calls of a Persisted driver ([#205](https://github.com/nanfeng-labs/miju/pull/205))
 - fix(core): cancel running tasks on kill without task-context ([#204](https://github.com/nanfeng-labs/miju/pull/204))
 - fix(core): end a worker stream whose start was rejected ([#203](https://github.com/nanfeng-labs/miju/pull/203))
 - fix(sentry): report a finished task to the hub it started on ([#202](https://github.com/nanfeng-labs/miju/pull/202))
