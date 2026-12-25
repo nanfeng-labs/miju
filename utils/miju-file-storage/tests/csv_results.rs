@@ -201,7 +201,17 @@ async fn legacy_result_files_keep_their_layout_and_scalar_reader() {
 
 #[test]
 fn malformed_versioned_results_are_rejected_without_modifying_files() {
-    for cell in ["", "0", "gg", "é0", "6e756c6c", "5b312c325d"] {
+    // The last three are `[1,"2"]`, `[1,-1]` and `[1,2,3]`.
+    for cell in [
+        "",
+        "0",
+        "gg",
+        "é0",
+        "6e756c6c",
+        "5b312c2232225d",
+        "5b312c2d315d",
+        "5b312c322c335d",
+    ] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("invalid.csv");
         let bytes = format!("args,result_v1,task_id\n7,{cell},first\n");
