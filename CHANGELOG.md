@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): wake every clone of a combined poll strategy ([#207](https://github.com/nanfeng-labs/miju/pull/207))
 - fix(core): drive every strategy of a combined poll strategy ([#206](https://github.com/nanfeng-labs/miju/pull/206))
 - fix(core): use one worker name for all calls of a Persisted driver ([#205](https://github.com/nanfeng-labs/miju/pull/205))
 - fix(core): cancel running tasks on kill without task-context ([#204](https://github.com/nanfeng-labs/miju/pull/204))

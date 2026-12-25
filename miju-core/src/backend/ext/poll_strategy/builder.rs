@@ -1,6 +1,10 @@
 use std::{
-    sync::Arc,
-    task::{Context, Poll},
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
 };
 
 #[cfg(feature = "sleep")]
@@ -20,19 +24,60 @@ use crate::backend::ext::poll_strategy::{
 /// so each of them keeps waking the worker whichever one is ready or exhausted.
 /// It has an event when any strategy has one, and is exhausted when all of them are.
 /// Poll notifications are not forwarded to the child strategies. Clones share the
-/// same strategy state.
-#[derive(Clone, Default)]
+/// same strategy state, and an event of any strategy wakes the last poller of every
+/// clone.
+#[derive(Default)]
 pub struct Strategy {
-    strategies: Arc<std::sync::Mutex<Vec<BoxedPollStrategy>>>,
+    strategies: Arc<Mutex<Vec<BoxedPollStrategy>>>,
+    pollers: Arc<Pollers>,
+    key: usize,
+}
+
+/// The last waker of each [`Strategy`] clone. The shared strategies keep only one
+/// waker, so they are driven with this one, which wakes every clone.
+#[derive(Default)]
+struct Pollers {
+    wakers: Mutex<HashMap<usize, Waker>>,
+    next_key: AtomicUsize,
+}
+
+impl Wake for Pollers {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        // Wakers may poll a clone right away, so call them outside the lock.
+        let wakers = std::mem::take(&mut *self.wakers.lock().unwrap());
+        for waker in wakers.into_values() {
+            waker.wake();
+        }
+    }
+}
+
+impl Clone for Strategy {
+    fn clone(&self) -> Self {
+        Self {
+            strategies: self.strategies.clone(),
+            pollers: self.pollers.clone(),
+            // The first strategy uses key 0.
+            key: self.pollers.next_key.fetch_add(1, Ordering::Relaxed) + 1,
+        }
+    }
+}
+
+impl Drop for Strategy {
+    fn drop(&mut self) {
+        let waker = self.pollers.wakers.lock().unwrap().remove(&self.key);
+        drop(waker);
+    }
 }
 
 impl Strategy {
     /// Generate a builder for combining strategies
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            strategies: Default::default(),
-        }
+        Self::default()
     }
 
     /// Apply a polling strategy to the builder
@@ -80,6 +125,13 @@ impl std::fmt::Debug for Strategy {
 
 impl PollStrategy for Strategy {
     fn poll_drive(&mut self, cx: &mut Context<'_>, worker: &PollSnapshot) -> Poll<Option<()>> {
+        let previous = {
+            let mut wakers = self.pollers.wakers.lock().unwrap();
+            wakers.insert(self.key, cx.waker().clone())
+        };
+        drop(previous);
+        let waker = Waker::from(self.pollers.clone());
+        let cx = &mut Context::from_waker(&waker);
         // A strategy only arranges its next wakeup when it is driven, so a ready
         // or exhausted one must not keep the others from being driven.
         let (mut event, mut waiting) = (false, false);

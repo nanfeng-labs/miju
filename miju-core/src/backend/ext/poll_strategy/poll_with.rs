@@ -212,6 +212,49 @@ mod tests {
     }
 
     #[test]
+    fn combined_strategy_keeps_waking_every_clone() {
+        let interval = Strategy::new().interval(Duration::from_millis(10));
+        let dropped = interval.clone();
+        let mut first = PollWith::new(MemoryStorage::<u32>::new(), interval.clone());
+        let mut second = PollWith::new(MemoryStorage::<u32>::new(), interval);
+        let worker = WorkerContext::new("cloned-polling");
+        let (first_tx, first_rx) = mpsc::channel();
+        let (second_tx, second_rx) = mpsc::channel();
+        let first_waker = Waker::from(Arc::new(Notify(first_tx)));
+        let second_waker = Waker::from(Arc::new(Notify(second_tx)));
+        drop(dropped);
+
+        for tick in 1..=3 {
+            let mut cx = Context::from_waker(&first_waker);
+            assert!(first.poll_next(&mut cx, &worker).is_pending());
+            let mut cx = Context::from_waker(&second_waker);
+            assert!(second.poll_next(&mut cx, &worker).is_pending());
+            for (name, wakes) in [("first", &first_rx), ("second", &second_rx)] {
+                assert!(
+                    wakes.recv_timeout(Duration::from_secs(2)).is_ok(),
+                    "{name} did not receive wake {tick}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_a_combined_strategy_clone_releases_its_waker() {
+        let mut strategy = Strategy::new().interval(Duration::from_secs(3600));
+        let mut clone = strategy.clone();
+        let notify = Arc::new(Notify(mpsc::channel().0));
+        let waker = Waker::from(notify.clone());
+        let mut cx = Context::from_waker(&waker);
+        let snapshot = Default::default();
+        assert!(clone.poll_drive(&mut cx, &snapshot).is_pending());
+        assert!(strategy.poll_drive(&mut cx, &snapshot).is_pending());
+        // Held here, by `waker`, and once for each clone.
+        assert_eq!(Arc::strong_count(&notify), 4);
+        drop(clone);
+        assert_eq!(Arc::strong_count(&notify), 3);
+    }
+
+    #[test]
     fn ready_future_keeps_waking_an_idle_backend() {
         assert_idle_backend_keeps_waking(FutureStrategy::new(|_| std::future::ready(())));
     }
