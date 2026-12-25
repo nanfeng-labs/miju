@@ -227,8 +227,8 @@ where
                     let decoded = result
                         .result
                         .as_ref()
-                        .map(|a| Output::deserialize(a).map_err(|e| e.to_string()))
-                        .map_err(|e| MemoryStorageError::Other(e.as_str().into()))?;
+                        .map_err(Clone::clone)
+                        .and_then(|a| Output::deserialize(a).map_err(|e| e.to_string()));
                     Ok(TaskResult {
                         task_id: result.task_id.clone(),
                         attempt: result.attempt,

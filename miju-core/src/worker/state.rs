@@ -48,6 +48,18 @@ impl WorkerState {
         self.inner.store(state as usize, order);
     }
 
+    /// Moves `from` to `to` only if no concurrent control changed the state first.
+    pub(crate) fn transition(&self, from: InnerWorkerState, to: InnerWorkerState) -> bool {
+        self.inner
+            .compare_exchange(
+                from as usize,
+                to as usize,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
     pub(crate) fn request_stop(&self) -> Result<bool, WorkerError> {
         let mut current = self.inner.load(Ordering::SeqCst);
         loop {
