@@ -5,7 +5,7 @@ use futures_util::{FutureExt, StreamExt};
 use miju_core::task::{builder::TaskBuilder, context::TaskContext};
 use miju_core::{
     backend::{TaskSink, memory::MemoryStorage},
-    error::{WorkerError, WorkerStateError},
+    error::{AbortError, WorkerError, WorkerStateError},
     worker::{
         builder::WorkerBuilder, context::WorkerContext, event::Event,
         ext::event_listener::EventListenerExt,
@@ -408,4 +408,60 @@ fn a_rejected_start_reports_its_error_once_and_ends_the_stream() {
     assert!(matches!(rejected.next().now_or_never(), Some(None)));
     drop(rejected);
     assert!(context.is_running(), "the owner keeps running");
+}
+
+/// Runs with and without `task-context`: both cancel the running tasks.
+#[tokio::test]
+async fn kill_makes_a_draining_worker_exit() {
+    let mut storage = MemoryStorage::new();
+    for value in 0..3_u32 {
+        storage.push(value).await.unwrap();
+    }
+    let mut context = WorkerContext::new("kill-draining");
+    let mut stream = WorkerBuilder::new(&context)
+        .backend(storage)
+        .build(|_: u32| pending::<()>())
+        .stream();
+    assert!(matches!(stream.next().await, Some(Ok(Event::Start))));
+    assert!(stream.next().now_or_never().is_none());
+    assert_eq!(context.task_count(), 3);
+    context.stop().unwrap();
+    assert!(stream.next().now_or_never().is_none());
+
+    context.kill().unwrap();
+    for _ in 0..3 {
+        let Some(Some(Ok(Event::Error(error)))) = stream.next().now_or_never() else {
+            panic!("each killed task reports an error");
+        };
+        assert!(error.downcast_ref::<AbortError>().is_some(), "{error}");
+    }
+    assert!(matches!(
+        stream.next().now_or_never(),
+        Some(Some(Ok(Event::Exit)))
+    ));
+    assert!(matches!(stream.next().now_or_never(), Some(None)));
+    assert_eq!(context.task_count(), 0);
+}
+
+/// The running tasks wake the worker themselves, so a kill from another thread
+/// ends a worker that is waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kill_from_another_thread_ends_a_waiting_worker() {
+    let mut storage = MemoryStorage::new();
+    storage.push(1_u32).await.unwrap();
+    let mut context = WorkerContext::new("kill-remote");
+    let worker = WorkerBuilder::new(&context)
+        .backend(storage)
+        .build(|_: u32| pending::<()>());
+    let run = tokio::spawn(worker.run());
+    while context.task_count() == 0 {
+        tokio::task::yield_now().await;
+    }
+    context.stop().unwrap();
+    context.kill().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("kill must end the worker")
+        .unwrap()
+        .unwrap();
 }
