@@ -74,7 +74,11 @@ where
         loop {
             match this.phase {
                 WorkerPhase::Start => {
-                    this.handle.start()?;
+                    if let Err(error) = this.handle.start() {
+                        // This stream never ran, and polling it again cannot start it.
+                        *this.phase = WorkerPhase::Done;
+                        return Poll::Ready(Some(Err(error)));
+                    }
                     debug!("worker started");
                     *this.phase = WorkerPhase::Running;
                     return Poll::Ready(Some(Ok(Event::Start)));

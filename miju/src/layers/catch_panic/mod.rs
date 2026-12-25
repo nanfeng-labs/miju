@@ -115,7 +115,8 @@
 //! ## Capture boundary
 //!
 //! The layer catches unwinding panics from [`Service::call`] and polling the
-//! returned future. It forwards readiness checks without catching panics and
+//! returned future, including a panic raised while dropping the caught panic's
+//! payload. It forwards readiness checks without catching panics and
 //! does not catch panics in a custom panic handler or separately spawned tasks.
 //! Rust's panic hook still runs before a panic is caught. With `panic = "abort"`,
 //! the process terminates instead of unwinding.
@@ -294,7 +295,9 @@ where
                     .take()
                     .expect("future polled after completion");
                 let panic_err = panic_err.take().expect("future polled after completion");
-                Poll::Ready(Err(panic_handler(&panic_err).into()))
+                let error = panic_handler(&panic_err).into();
+                drop_payload(panic_err);
+                Poll::Ready(Err(error))
             }
             KindProj::Future {
                 future,
@@ -306,10 +309,20 @@ where
                     let mut panic_handler = panic_handler
                         .take()
                         .expect("future polled after completion");
-                    Poll::Ready(Err(panic_handler(&panic_err).into()))
+                    let error = panic_handler(&panic_err).into();
+                    drop_payload(panic_err);
+                    Poll::Ready(Err(error))
                 }
             },
         }
+    }
+}
+
+/// Drops a caught payload whose destructor may panic too.
+fn drop_payload(payload: Box<dyn Any + Send>) {
+    if let Err(nested) = std::panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        // Dropping this one could panic again, so leak it.
+        let _leaked = std::mem::ManuallyDrop::new(nested);
     }
 }
 

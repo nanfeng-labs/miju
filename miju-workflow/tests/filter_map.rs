@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     panic::AssertUnwindSafe,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     task::Context,
@@ -425,13 +425,22 @@ fn filter_id_metadata_reads_legacy_and_rejects_invalid_tagged_values() {
 async fn collect_stored_results(
     results: Vec<Result<Value, String>>,
 ) -> (Result<GoTo<StepResponse>, BoxDynError>, BackendHandle) {
+    collect_stored_results_as::<u32>(results).await
+}
+
+async fn collect_stored_results_as<Output>(
+    results: Vec<Result<Value, String>>,
+) -> (Result<GoTo<StepResponse>, BoxDynError>, BackendHandle)
+where
+    Output: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
+{
     let mut backend = InMemoryWorkflow::<Vec<u32>>::create();
     let mut reader = backend.clone();
     let layer = backend.middleware(&mut WorkerContext::new("stored-filter-results"));
     let store = layer.store();
     let flow = SteppedFlow::new("stored-filter-results")
-        .filter_map(async |n: u32| Some(n))
-        .and_then(async |values: Vec<u32>| values.len());
+        .filter_map(async |_: u32| None::<Output>)
+        .and_then(async |values: Vec<Output>| values.len());
     let service = layer.layer(flow.into_service(backend).service);
     service
         .clone()
@@ -557,4 +566,81 @@ async fn collector_preserves_none_and_non_break_omissions() {
         assert_eq!(next.task_id(), response.next_task_id.as_ref());
         assert_queue_empty(&mut reader);
     }
+}
+
+#[tokio::test]
+async fn collector_keeps_null_next_results_and_discards_null_breaks() {
+    let discarded = Ok(json!({"Break": {"result": null, "next_task_id": null}}));
+    let kept_null = Ok(json!({"Next": {"result": null, "next_task_id": null}}));
+    let kept = Ok(json!({"Break": {"result": 2, "next_task_id": null}}));
+    let results = vec![discarded, kept_null.clone(), kept];
+    let (result, mut reader) = collect_stored_results_as::<Option<u32>>(results).await;
+    let GoTo::Next(response) = result.unwrap() else {
+        panic!("the retained values must continue");
+    };
+    let mut values: Vec<Option<u32>> = serde_json::from_value(response.result).unwrap();
+    values.sort();
+    assert_eq!(values, [None, Some(2)]);
+    next_task(&mut reader).await;
+    assert_queue_empty(&mut reader);
+
+    // An output type that cannot hold null reports it instead of losing the element.
+    let (result, mut reader) = collect_stored_results(vec![kept_null]).await;
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("expected u32"), "{error}");
+    assert_queue_empty(&mut reader);
+}
+
+#[tokio::test]
+async fn kept_none_values_reach_the_next_step() {
+    let backend = InMemoryWorkflow::create();
+    let mut producer = backend.clone();
+    producer.push(vec![1u32, 2, 3, 4]).await.unwrap();
+    let seen = Arc::new(Mutex::new(None));
+    let record = seen.clone();
+    let flow = SteppedFlow::new("lookup")
+        // Keep every element; odd numbers have no value.
+        .filter_map(async |n: u32| Some((n % 2 == 0).then_some(n)))
+        .and_then(move |mut values: Vec<Option<u32>>, worker: WorkerContext| {
+            let record = record.clone();
+            async move {
+                values.sort();
+                *record.lock().unwrap() = Some(values);
+                worker.stop().unwrap();
+            }
+        });
+    let worker = WorkerBuilder::new("lookup").backend(backend).build(flow);
+    tokio::time::timeout(DEADLINE, worker.run())
+        .await
+        .expect("the next step must run")
+        .unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some(vec![None, None, Some(2), Some(4)]),
+        "the next step must receive all four kept values"
+    );
+}
+
+#[tokio::test]
+async fn kept_unit_values_reach_the_next_step() {
+    let backend = InMemoryWorkflow::create();
+    let mut producer = backend.clone();
+    producer.push(vec![1u32, 2, 3]).await.unwrap();
+    let seen = Arc::new(Mutex::new(None));
+    let record = seen.clone();
+    let flow = SteppedFlow::new("units")
+        .filter_map(async |_: u32| Some(()))
+        .and_then(move |values: Vec<()>, worker: WorkerContext| {
+            let record = record.clone();
+            async move {
+                *record.lock().unwrap() = Some(values.len());
+                worker.stop().unwrap();
+            }
+        });
+    let worker = WorkerBuilder::new("units").backend(backend).build(flow);
+    tokio::time::timeout(DEADLINE, worker.run())
+        .await
+        .expect("the next step must run")
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), Some(3));
 }

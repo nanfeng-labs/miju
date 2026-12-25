@@ -257,3 +257,33 @@ async fn actual_executor_repolls_after_wake_during_delayed_feedback() {
         "executor did not consume queued wake and resume polling: {result:?}"
     );
 }
+
+#[test]
+fn backoff_without_a_practical_limit_survives_many_idle_polls() {
+    for config in [
+        BackoffConfig::new(Duration::MAX).with_jitter(0.0),
+        BackoffConfig::new(Duration::MAX).with_jitter(1.0),
+        BackoffConfig::new(Duration::MAX).with_multiplier(f64::INFINITY),
+    ] {
+        let strategy = BackoffStrategy::new(Duration::from_millis(1), config);
+        let mut backend = PollWith::new(MemoryStorage::<()>::new(), strategy);
+        let worker = WorkerContext::new("unlimited-backoff");
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(backend.poll_ready(&mut cx, &worker).is_ready());
+        for _ in 0..200 {
+            assert!(backend.poll_next(&mut cx, &worker).is_pending());
+            // Let the first timer fire, so later waits start from the long delay.
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
+}
+
+#[test]
+fn an_invalid_multiplied_delay_falls_back_to_the_maximum() {
+    for multiplier in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+        let config = BackoffConfig::new(Duration::from_millis(20))
+            .with_multiplier(multiplier)
+            .with_jitter(0.0);
+        assert_idle_backend_keeps_waking(BackoffStrategy::new(Duration::from_millis(5), config));
+    }
+}

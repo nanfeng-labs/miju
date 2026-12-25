@@ -18,7 +18,9 @@
 //!     });
 //! ```
 //!
-//! This will print every event emitted by the worker.
+//! This will print every event emitted by the worker, including events emitted
+//! through any clone of its context while it runs, such as the `Stop` of a
+//! [`WorkerContext::stop`] call. The callback runs on the emitting thread.
 //!
 use tower_layer::{Layer, Stack};
 use tower_service::Service;
