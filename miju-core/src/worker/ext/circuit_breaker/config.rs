@@ -3,7 +3,10 @@ use std::time::Duration;
 /// Configuration options for the circuit breaker.
 #[derive(Debug, Clone)]
 pub struct CircuitBreakerConfig {
-    /// Maximum number of failures before opening the circuit
+    /// Number of consecutive failures that opens the circuit
+    ///
+    /// While the circuit is closed, every success resets the count. With
+    /// concurrent tasks, the order in which they finish decides.
     pub failure_threshold: u32,
     /// Time to wait before attempting to close the circuit
     ///
@@ -29,7 +32,7 @@ impl Default for CircuitBreakerConfig {
 
 // Configuration builder methods
 impl CircuitBreakerConfig {
-    /// Sets the failure threshold
+    /// Sets the number of consecutive failures that opens the circuit
     #[must_use]
     pub fn failure_threshold(mut self, threshold: u32) -> Self {
         self.failure_threshold = threshold;

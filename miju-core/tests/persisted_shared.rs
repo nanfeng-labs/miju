@@ -261,3 +261,38 @@ fn initializing_shared_worker_preserves_existing_service() {
 fn initializing_shared_worker_preserves_pending_completion() {
     run_shared_workers(true);
 }
+
+#[test]
+fn worker_stopped_on_start_leaves_the_shared_driver_to_the_next_worker() {
+    let provider = Provider::default();
+    let task = TaskBuilder::new(7).task_id(7_u64.into()).build();
+    provider.0.lock().unwrap().tasks.push_back(task);
+    let shared = Shared::new(Adapter(Persisted::new(provider)));
+    let mut cx = Context::from_waker(noop_waker_ref());
+
+    let context = WorkerContext::new("first");
+    let first = WorkerBuilder::new(&context)
+        .backend(shared.clone())
+        .build(complete_and_stop);
+    let mut first = Box::pin(first.stream());
+    assert!(matches!(
+        first.poll_next_unpin(&mut cx),
+        Poll::Ready(Some(Ok(Event::Start)))
+    ));
+    context.stop().unwrap();
+    while !matches!(first.poll_next_unpin(&mut cx), Poll::Ready(None)) {}
+
+    let second = WorkerBuilder::new("second")
+        .backend(shared)
+        .build(complete_and_stop);
+    let mut second = Box::pin(second.stream());
+    assert!(matches!(
+        second.poll_next_unpin(&mut cx),
+        Poll::Ready(Some(Ok(Event::Start)))
+    ));
+    let event = second.poll_next_unpin(&mut cx);
+    assert!(
+        matches!(event, Poll::Ready(Some(Ok(Event::Success(_))))),
+        "{event:?}"
+    );
+}

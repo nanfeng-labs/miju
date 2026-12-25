@@ -9,6 +9,11 @@
 //! backend middleware that can be initialized by multiple workers. The driver
 //! itself does not implement `Backend`.
 //!
+//! A worker that finds no task waits until something wakes it. Deliver storage
+//! notifications through a [polling strategy](crate::backend::ext::poll_strategy):
+//! the driver then fetches after every event, including one that arrives while an
+//! earlier fetch is still running.
+//!
 //! Providers are responsible for atomic task claims and storage guarantees.
 //! Cloning a driver clones the provider and resets all local polling, event,
 //! and submission state; whether providers share storage depends on their
@@ -19,8 +24,12 @@ use std::{
     fmt::Debug,
     ops::{Deref, DerefMut},
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll, ready},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_channel::mpsc::{self, Receiver, Sender};
@@ -86,6 +95,21 @@ pub trait Persistence: Clone + Send + 'static {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
+/// How long an empty fetch answers workers that have not heard of it. Completing it
+/// wakes every worker of a shared driver at once, so they all poll well within this
+/// time; a worker that comes later asks for its own reasons and needs a new fetch.
+const EMPTY_FETCH_LIFETIME: Duration = Duration::from_millis(100);
+
+/// A worker that polls the driver.
+#[derive(Debug)]
+struct Poller {
+    // The worker's request counter, which also identifies it.
+    requests: Arc<AtomicUsize>,
+    seen_requests: usize,
+    // Whether the worker has heard of the latest empty fetch.
+    told_empty: bool,
+}
+
 /// A driver that advances a [`Persistence`] instance and emits its tasks.
 ///
 /// Storage integrations delegate backend polling to this driver and use its
@@ -99,8 +123,12 @@ where
     state: State<Task<P::Compact>, P::Error>,
     // Park only Buffered/Fetch while the active state drives maintenance.
     suspended_state: Option<State<Task<P::Compact>, P::Error>>,
-    // poll_ready finished a fetch with no tasks; poll_next reports it instead of fetching.
-    fetched_empty: bool,
+    // When a fetch that workers waited for found no tasks. Each worker hears of it once
+    // instead of fetching again, because its completion is what woke them.
+    fetched_empty: Option<Instant>,
+    // A strategy asked for tasks after the latest fetch began.
+    fetch_again: bool,
+    pollers: Vec<Poller>,
     heartbeat_timer: Option<Delay>,
     receiver: Option<Receiver<TaskEvent<P::Response>>>,
     // Handles events of dispatched requests while `Dead`.
@@ -119,7 +147,9 @@ where
             inner: self.inner.clone(),
             state: State::NotBootstrapped,
             suspended_state: None,
-            fetched_empty: false,
+            fetched_empty: None,
+            fetch_again: false,
+            pollers: Vec::new(),
             heartbeat_timer: None,
             receiver: None,
             dead_events: None,
@@ -163,6 +193,11 @@ macro_rules! poll_fut_or_return {
     };
 }
 
+/// The event channel's buffer size for a batch size, within the channel's limit.
+fn event_capacity(batch_size: usize) -> usize {
+    batch_size.saturating_mul(4).min(usize::MAX >> 3)
+}
+
 impl<P> Persisted<P>
 where
     P: Persistence + Clone,
@@ -182,7 +217,9 @@ where
             shared_sender: None,
             state: State::NotBootstrapped,
             suspended_state: None,
-            fetched_empty: false,
+            fetched_empty: None,
+            fetch_again: false,
+            pollers: Vec::new(),
             sink_buffer: Vec::new(),
             sink_future: None,
         }
@@ -199,6 +236,44 @@ where
     /// initialized heartbeat timer before driving `Ready`, `Buffered` or `Fetch`.
     pub fn state_mut(&mut self) -> &mut State<Task<P::Compact>, P::Error> {
         &mut self.state
+    }
+
+    /// Finds the polling worker and notes whether a strategy asked it for tasks.
+    fn poller(&mut self, worker: &WorkerContext) -> usize {
+        let requests = worker.poll_requests.load(Ordering::Acquire);
+        let known = self
+            .pollers
+            .iter()
+            .position(|poller| Arc::ptr_eq(&poller.requests, &worker.poll_requests));
+        if let Some(index) = known {
+            let seen = &mut self.pollers[index].seen_requests;
+            self.fetch_again |= std::mem::replace(seen, requests) != requests;
+            return index;
+        }
+        // Forget workers whose contexts are gone.
+        self.pollers
+            .retain(|poller| Arc::strong_count(&poller.requests) > 1);
+        self.fetch_again |= requests != 0;
+        self.pollers.push(Poller {
+            requests: worker.poll_requests.clone(),
+            seen_requests: requests,
+            told_empty: false,
+        });
+        self.pollers.len() - 1
+    }
+
+    fn finish_empty_fetch(&mut self) {
+        self.fetched_empty = Some(Instant::now());
+        for poller in &mut self.pollers {
+            poller.told_empty = false;
+        }
+    }
+
+    /// Whether the latest empty fetch answers this poll. It does so once per worker.
+    fn tell_empty(&mut self, poller: usize) -> bool {
+        self.fetched_empty
+            .is_some_and(|at| at.elapsed() < EMPTY_FETCH_LIFETIME)
+            && !std::mem::replace(&mut self.pollers[poller].told_empty, true)
     }
 
     /// Drains any pending events from the receiver.
@@ -243,15 +318,14 @@ where
 
     /// Builds the task event layer and installs its receiver.
     ///
-    /// The channel capacity is `batch_size * 4`. Calling this again replaces
+    /// The channel capacity is `batch_size * 4`, or the largest a channel
+    /// supports if that is smaller. Calling this again replaces
     /// the receiver and disconnects services built from the previous layer.
     /// This also replaces a channel installed by [`shared_layer`](Self::shared_layer).
     /// Use `shared_layer` for repeated backend middleware initialization.
     /// Result persistence and task locking are disabled until explicitly enabled.
     pub fn layer<C>(&mut self, codec: C, batch_size: usize) -> TaskPersistLayer<C, P::Response> {
-        // The service currently emits only Lock and Complete.
-        let buffer = batch_size * 4;
-        let (tx, rx) = mpsc::channel(buffer);
+        let (tx, rx) = mpsc::channel(event_capacity(batch_size));
         self.receiver = Some(rx);
         self.shared_sender = None;
         TaskPersistLayer::new(tx, codec)
@@ -260,7 +334,7 @@ where
     /// Builds a task event layer that shares this driver's event channel.
     ///
     /// Use this in backend middleware that may be initialized by multiple workers.
-    /// The first call installs a channel with buffer size `batch_size * 4`,
+    /// The first call installs a channel sized as described for `layer`,
     /// replacing any previous [`layer`](Self::layer). Later calls reuse the
     /// channel and its buffer size, even after all returned layers are dropped.
     /// Each call uses its own codec, with result persistence and locking disabled.
@@ -273,7 +347,7 @@ where
         batch_size: usize,
     ) -> TaskPersistLayer<C, P::Response> {
         let sender = self.shared_sender.get_or_insert_with(|| {
-            let (sender, receiver) = mpsc::channel(batch_size * 4);
+            let (sender, receiver) = mpsc::channel(event_capacity(batch_size));
             self.receiver = Some(receiver);
             sender
         });
@@ -307,7 +381,7 @@ where
                     match result {
                         Ok(tasks) if tasks.is_empty() => {
                             self.suspended_state = None;
-                            self.fetched_empty = true;
+                            self.finish_empty_fetch();
                         }
                         Ok(tasks) => {
                             self.suspended_state = Some(State::Buffered(tasks.into()));
@@ -371,9 +445,11 @@ where
                 },
 
                 State::Ready => {
-                    let heartbeat_due = Pin::new(self.heartbeat_timer.as_mut().unwrap())
-                        .poll(cx)
-                        .is_ready();
+                    // poll_close can finish a registration without arming the timer.
+                    let timer = self
+                        .heartbeat_timer
+                        .get_or_insert_with(|| Delay::new(heartbeat_interval));
+                    let heartbeat_due = Pin::new(timer).poll(cx).is_ready();
 
                     trace!(
                         heartbeat_due,
@@ -462,17 +538,20 @@ where
         worker: &WorkerContext,
     ) -> Poll<Option<Result<Task<P::Compact>, P::Error>>> {
         trace!("poll_next: poll: {state:?}", state = self.state);
+        let poller = self.poller(worker);
+        if matches!(self.state, State::Ready) && !self.fetch_again && self.tell_empty(poller) {
+            trace!("poll_next: the latest fetch was empty -> parking waker");
+            worker.register_waker(cx);
+            return Poll::Pending;
+        }
+        let mut fetched = false;
         loop {
             match &mut self.state {
-                State::Ready if self.fetched_empty => {
-                    trace!("poll_next: poll_ready finished an empty batch -> parking waker");
-                    self.fetched_empty = false;
-                    worker.register_waker(cx);
-                    return Poll::Pending;
-                }
-
                 State::Ready => {
                     trace!("poll_next: State::Ready -> dispatching Fetch future");
+                    self.fetch_again = false;
+                    self.fetched_empty = None;
+                    fetched = true;
                     let mut provider = self.inner.clone();
                     let worker = worker.clone();
                     let fut = async move { provider.fetch_next(&worker).await };
@@ -484,10 +563,21 @@ where
                         return Poll::Pending;
                     }
                     Poll::Ready(Ok(tasks)) if tasks.is_empty() => {
+                        self.state = State::Ready;
+                        if self.fetch_again {
+                            trace!(
+                                "poll_next: fetch_next was empty but outdated -> fetching again"
+                            );
+                            continue;
+                        }
                         trace!(
                             "poll_next: fetch_next returned empty batch -> Ready, parking waker"
                         );
-                        self.state = State::Ready;
+                        // A fetch that never waited wakes nobody.
+                        if !fetched {
+                            self.finish_empty_fetch();
+                            self.pollers[poller].told_empty = true;
+                        }
                         worker.register_waker(cx);
                         return Poll::Pending;
                     }
@@ -552,7 +642,7 @@ where
             // Preserve close's existing fetch-cancellation boundary before waiting on maintenance.
             self.suspended_state = None;
         }
-        self.fetched_empty = false;
+        self.fetched_empty = None;
         if let Err(error) = ready!(self.poll_dead_events(cx)) {
             return Poll::Ready(Err(error));
         }
@@ -563,6 +653,10 @@ where
                 }
             }
             match &mut self.state {
+                // Nothing to wind down. Another worker sharing this driver still has
+                // to register before it fetches.
+                State::NotBootstrapped => return Poll::Ready(Ok(())),
+
                 // Let any in-flight future finish before we start forcing drains
                 State::RegisterWorker(fut) | State::HeartBeat(fut) => {
                     poll_fut_or_return!(fut, cx, self.state);
@@ -1483,6 +1577,43 @@ mod tests {
             independent.poll_ready(&mut cx),
             Poll::Ready(Err(_))
         ));
+    }
+
+    fn assert_next_worker_fetches(provider: &Provider, driver: &mut Persisted<Provider>) {
+        let batch = vec![task(7)];
+        provider.0.lock().unwrap().batches.push_back(batch);
+        let worker = WorkerContext::new("next");
+        ready(driver, &worker);
+        let next = driver.poll_next(&mut Context::from_waker(noop_waker_ref()), &worker);
+        assert!(matches!(next, Poll::Ready(Some(Ok(task))) if task.args == 7));
+        assert_eq!(provider.0.lock().unwrap().calls, ["register", "fetch"]);
+    }
+
+    #[test]
+    fn closing_before_registration_leaves_registration_to_the_next_worker() {
+        let (provider, mut driver, worker) = fixture();
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(matches!(
+            driver.poll_close(&mut cx, &worker),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(driver.state(), State::NotBootstrapped));
+        assert_next_worker_fetches(&provider, &mut driver);
+    }
+
+    #[test]
+    fn closing_during_registration_leaves_the_driver_ready_for_the_next_worker() {
+        let (provider, mut driver, worker) = fixture();
+        let gate = provider.gate("register");
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(driver.poll_ready(&mut cx, &worker, HEARTBEAT).is_pending());
+        assert!(driver.poll_close(&mut cx, &worker).is_pending());
+        gate.send(()).unwrap();
+        assert!(matches!(
+            driver.poll_close(&mut cx, &worker),
+            Poll::Ready(Ok(()))
+        ));
+        assert_next_worker_fetches(&provider, &mut driver);
     }
 
     #[test]
