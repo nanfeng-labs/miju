@@ -4,7 +4,7 @@ use std::{
     fmt,
     future::{Future, pending},
     io,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicUsize, Ordering},
@@ -272,7 +272,7 @@ fn backend_errors_drop_handlers_before_finalizing_the_owner() {
     for after in [AfterTask::ErrorOnReady, AfterTask::ErrorOnNext] {
         let mut fixture = Fixture::new(after);
         let handler = fixture.handler();
-        let mut run = Box::pin(fixture.builder().build(handler).run());
+        let mut run = pin!(fixture.builder().build(handler).run());
         let (observations, waker) = observe(&fixture);
         let mut cx = Context::from_waker(&waker);
         assert!(run.as_mut().poll(&mut cx).is_pending());

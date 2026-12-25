@@ -15,7 +15,7 @@ use miju_core::{
 use std::{
     future::{Future, pending},
     marker::PhantomData,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -116,7 +116,7 @@ async fn main_case(case: MainCancellation) -> bool {
                 future.notify = Some(handler_wakes.clone());
                 future
             });
-    let mut stream = Box::pin(worker.stream());
+    let mut stream = pin!(worker.stream());
     let waker = Waker::from(wakes.clone());
     let mut cx = Context::from_waker(&waker);
     assert!(matches!(
@@ -209,7 +209,7 @@ async fn runner_case(cooperative: bool, cancel_before_first_poll: bool, count: u
                 pending::<()>()
             },
         );
-    let mut worker_stream = Box::pin(worker.stream());
+    let mut worker_stream = pin!(worker.stream());
     let mut worker_cx = Context::from_waker(Waker::noop());
     assert!(matches!(
         worker_stream.as_mut().poll_next(&mut worker_cx),
@@ -234,7 +234,7 @@ async fn runner_case(cooperative: bool, cancel_before_first_poll: bool, count: u
     let wakes = Arc::new(CountWake::default());
     let waker = Waker::from(wakes.clone());
     let mut cx = Context::from_waker(&waker);
-    let mut runner = Box::pin(runner);
+    let mut runner = pin!(runner);
     if cancel_before_first_poll {
         context.cancel().unwrap();
     } else {
