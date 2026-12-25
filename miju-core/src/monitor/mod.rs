@@ -152,7 +152,7 @@ use std::{
 
 use futures_util::{
     Future, FutureExt, StreamExt,
-    future::{BoxFuture, Either, Shared},
+    future::{BoxFuture, Either, Shared, pending, select},
     stream::FuturesUnordered,
 };
 use tower_layer::Layer;
@@ -241,14 +241,19 @@ impl Future for MonitoredWorker {
                 .expect("future was just set above; this should be unreachable");
 
             let poll_result =
-                catch_unwind(AssertUnwindSafe(|| fut.poll_unpin(cx))).map_err(|err| {
-                    let err = if let Some(s) = err.downcast_ref::<&str>() {
+                catch_unwind(AssertUnwindSafe(|| fut.poll_unpin(cx))).map_err(|payload| {
+                    let err = if let Some(s) = payload.downcast_ref::<&str>() {
                         (*s).to_owned()
-                    } else if let Some(s) = err.downcast_ref::<String>() {
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
                         s.clone()
                     } else {
                         "Unknown panic".to_owned()
                     };
+                    // The payload's destructor may panic too. Dropping that second
+                    // payload could panic again, so leak it.
+                    if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                        let _leaked = std::mem::ManuallyDrop::new(nested);
+                    }
                     WorkerError::PanicError(err)
                 });
 
@@ -529,36 +534,21 @@ impl Monitor {
     where
         S: Send + Future<Output = std::io::Result<()>>,
     {
-        let shutdown = self.shutdown.clone();
         let ctx = self.context();
         let shutdown_after = async move {
             let res = signal.await;
             let _ = ctx.shutdown();
             res
         };
-        if let Some(terminator) = self.terminator {
+        if self.terminator.is_some() {
             let mut signal_error = None;
-            let mut worker_errors = Vec::new();
-            let result = match futures_util::future::select(
-                Self::run_all_workers(self.workers, shutdown, &mut worker_errors).boxed(),
-                async {
-                    signal_error = shutdown_after.await.err();
-                    terminator.await;
-                }
-                .boxed(),
-            )
-            .await
-            {
-                Either::Left((result, _)) => result,
-                Either::Right(((), _)) => Ok(()),
-            };
+            let result = self
+                .run_workers(async { signal_error = shutdown_after.await.err() })
+                .await;
             if let Some(error) = signal_error {
                 return Err(MonitorError::ShutdownSignal(error));
             }
             result?;
-            if !worker_errors.is_empty() {
-                return Err(MonitorError::ExitError(ExitError(worker_errors)));
-            }
         } else {
             let runner = self.run();
             let res = futures_util::join!(shutdown_after, runner); // If no terminator is provided, we wait for both the shutdown call and all workers to complete
@@ -581,18 +571,49 @@ impl Monitor {
     ///
     /// # Remarks
     ///
-    /// If all workers have completed execution, then by default the monitor will start a shutdown
+    /// If all workers have completed execution, then by default the monitor will start a shutdown.
+    ///
+    /// Once [`MonitorContext::shutdown`] is called, a terminator set with
+    /// [`with_terminator`](Self::with_terminator) or `shutdown_timeout` ends the run when it
+    /// completes, even if some workers have not finished.
     pub async fn run(self) -> Result<(), MonitorError> {
-        let shutdown = self.shutdown.clone();
-        let shutdown_future = self.shutdown.boxed().map(|_| ());
-        let mut worker_errors = Vec::new();
-        let (result, _) = futures_util::join!(
-            Self::run_all_workers(self.workers, shutdown, &mut worker_errors),
-            shutdown_future,
-        );
-
-        result
+        self.run_workers(pending()).await
     }
+
+    /// Runs the workers and polls `signal` beside them. Any shutdown, including one
+    /// `signal` starts, arms the terminator.
+    async fn run_workers(
+        self,
+        signal: impl Future<Output = ()> + Send,
+    ) -> Result<(), MonitorError> {
+        let shutdown = self.shutdown.clone();
+        let terminator = self.terminator;
+        let signalled = async {
+            signal.await;
+            pending::<()>().await
+        };
+        let terminated = async {
+            let Some(terminator) = terminator else {
+                return pending().await;
+            };
+            shutdown.await;
+            terminator.await;
+        };
+        let mut worker_errors = Vec::new();
+        if let Either::Left((result, _)) = select(
+            Self::run_all_workers(self.workers, self.shutdown, &mut worker_errors).boxed(),
+            select(signalled.boxed(), terminated.boxed()),
+        )
+        .await
+        {
+            return result;
+        }
+        if !worker_errors.is_empty() {
+            return Err(MonitorError::ExitError(ExitError(worker_errors)));
+        }
+        Ok(())
+    }
+
     async fn run_all_workers(
         workers: Vec<MonitoredWorker>,
         shutdown: Shutdown,
@@ -616,10 +637,19 @@ impl Monitor {
     }
 
     /// Handles all workers' events emitted
+    ///
+    /// Calling this again adds a handler. Each event reaches every handler, in
+    /// the order they were added.
     #[must_use]
     pub fn on_event<F: Fn(&WorkerContext, &Event) + Send + Sync + 'static>(self, f: F) -> Self {
         let _ = self.event_handler.write().map(|mut res| {
-            let _ = res.insert(Box::new(f));
+            *res = Some(match res.take() {
+                Some(current) => Box::new(move |ctx, event| {
+                    current(ctx, event);
+                    f(ctx, event);
+                }),
+                None => Box::new(f),
+            });
         });
         self
     }

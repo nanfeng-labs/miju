@@ -15,7 +15,7 @@ default = ["tracing"]
 tracing = ["dep:tracing", "miju-core/tracing"]
 
 [dependencies]
-miju-core = { version = "0.3.0", default-features = false, features = ["serde", "shared"] }
+miju-core = { version = "0.3.0", default-features = false, features = ["serde", "shared", "sleep"] }
 miju-codec = { version = "0.3.0" }
 petgraph = { version = "0.8.3", features = ["serde-1"] }
 dashmap = "6.2.1"

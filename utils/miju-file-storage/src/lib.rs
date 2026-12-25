@@ -373,6 +373,7 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
                     .map_err(|_| FileStorageError::WouldBlockLock)?
             };
             let mut updated = entry.clone();
+            updated.null_result = result.is_null();
             updated.result = Some(result);
             updated.attempt = attempt.unwrap_or(updated.attempt);
 
@@ -587,11 +588,13 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
             let line = adapter
                 .deserialize(trimmed)
                 .map_err(FileStorageError::AdapterError)?;
-            entries.push(
-                adapter
-                    .to_entry(line)
-                    .map_err(FileStorageError::AdapterError)?,
-            );
+            let mut entry = adapter
+                .to_entry(line)
+                .map_err(FileStorageError::AdapterError)?;
+            if entry.null_result && entry.result.is_none() {
+                entry.result = Some(Value::Null);
+            }
+            entries.push(entry);
         }
         Ok(entries)
     }
@@ -1026,6 +1029,7 @@ impl Adapter for CsvAdapter {
             task_id,
             args,
             ctx,
+            null_result: result.as_ref().is_some_and(Value::is_null),
             result,
             idempotency_key,
             attempt,
@@ -1901,6 +1905,7 @@ mod tests {
             args: serde_json::json!({"text": "comma, newline\n"}),
             ctx: MetadataStore::default(),
             result: None,
+            null_result: false,
             idempotency_key: None,
             attempt: 0,
         };
