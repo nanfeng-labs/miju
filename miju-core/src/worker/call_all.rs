@@ -14,6 +14,7 @@ use tower_service::Service;
 
 use crate::{
     backend::Backend,
+    contain::Contained,
     error::{BoxDynError, WorkerStateError},
     worker::{
         WorkerContext,
@@ -103,11 +104,13 @@ fn stop_waiting(capacity: &mut Option<CapacitySlot>) {
 
 /// A task's future together with the shared-capacity slot it was started with.
 ///
-/// The slot is returned when the future completes or is dropped.
+/// The slot is returned when the future completes or is dropped, even if its
+/// destructor panics.
 #[pin_project::pin_project]
 pub(crate) struct WithSlot<F> {
     #[pin]
-    future: F,
+    future: Contained<F>,
+    // Declared last, so that it is returned only after the future is gone.
     _slot: Option<Slot>,
 }
 
@@ -347,7 +350,7 @@ where
             let slot = this.capacity.as_mut().and_then(CapacitySlot::take);
             // Unwrap: The check above always sets `this.curr_req` if none and continues if no request.
             this.queue.push(WithSlot {
-                future: svc.call(this.curr_req.take().unwrap()),
+                future: Contained::new(svc.call(this.curr_req.take().unwrap())),
                 _slot: slot,
             });
         }
