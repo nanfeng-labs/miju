@@ -70,9 +70,11 @@ struct SharedState {
 }
 
 #[derive(Debug)]
-/// Retains readiness until dispatch and admits the call it was ready for, even if
-/// a peer has opened the shared circuit since; the call still updates the shared
-/// recovery state. A call made without readiness is rejected while the circuit is open.
+/// Retains the circuit's admission until dispatch and admits the call it was ready
+/// for, even if a peer has opened the shared circuit since; the call still updates
+/// the shared recovery state. The inner service can still withdraw its readiness,
+/// for example when the worker is paused, which gives up the admission. A call made
+/// without readiness is rejected while the circuit is open.
 pub struct CircuitBreakerService<S> {
     inner: S,
     config: CircuitBreakerConfig,
@@ -172,6 +174,9 @@ impl<S> CircuitBreakerService<S> {
         } = &mut *shared;
         stats.success_count += 1;
 
+        if stats.state == CircuitState::Closed {
+            stats.failure_count = 0;
+        }
         if stats.state == CircuitState::HalfOpen {
             let total_calls = stats.success_count + stats.failure_count;
             let success_rate = stats.success_count as f32 / total_calls as f32;
@@ -290,11 +295,8 @@ where
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if self.inner_ready {
-            return Poll::Ready(Ok(()));
-        }
-        // Check if circuit allows requests
-        if !self.can_make_request(cx) {
+        // Check if circuit allows requests, unless it already admitted the next one
+        if !self.inner_ready && !self.can_make_request(cx) {
             return Poll::Pending;
         }
 
@@ -331,6 +333,9 @@ where
                             exhausted_since,
                         } = &mut *shared;
                         s.success_count += 1;
+                        if s.state == CircuitState::Closed {
+                            s.failure_count = 0;
+                        }
                         if s.state == CircuitState::HalfOpen {
                             let total_calls = s.success_count + s.failure_count;
                             let success_rate = s.success_count as f32 / total_calls as f32;

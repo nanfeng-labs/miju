@@ -5,7 +5,7 @@
 //! by temporarily halting task processing when a configurable error threshold is reached.
 //!
 //! # Features
-//! - Automatically breaks the circuit when a failure threshold is hit.
+//! - Automatically breaks the circuit after a configurable number of consecutive failures.
 //! - Configurable recovery timeout, success threshold, and half-open state behavior.
 //! - Integrates with worker middleware stack.
 //! - A rejected second delivery of a running task never ran, so it does not count.
