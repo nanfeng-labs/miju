@@ -241,14 +241,19 @@ impl Future for MonitoredWorker {
                 .expect("future was just set above; this should be unreachable");
 
             let poll_result =
-                catch_unwind(AssertUnwindSafe(|| fut.poll_unpin(cx))).map_err(|err| {
-                    let err = if let Some(s) = err.downcast_ref::<&str>() {
+                catch_unwind(AssertUnwindSafe(|| fut.poll_unpin(cx))).map_err(|payload| {
+                    let err = if let Some(s) = payload.downcast_ref::<&str>() {
                         (*s).to_owned()
-                    } else if let Some(s) = err.downcast_ref::<String>() {
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
                         s.clone()
                     } else {
                         "Unknown panic".to_owned()
                     };
+                    // The payload's destructor may panic too. Dropping that second
+                    // payload could panic again, so leak it.
+                    if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                        let _leaked = std::mem::ManuallyDrop::new(nested);
+                    }
                     WorkerError::PanicError(err)
                 });
 
