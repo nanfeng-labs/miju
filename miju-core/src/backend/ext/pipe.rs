@@ -48,6 +48,11 @@
 //! them, and already available destination tasks can be consumed while the source
 //! is pending.
 //!
+//! Each poll moves a limited number of tasks before it asks the destination for
+//! one, so a source that is always ready cannot keep the worker from running
+//! tasks. The pipe does not limit how many tasks wait in the destination; that is
+//! up to the destination's own capacity.
+//!
 //! Like any producer, the pipe flushes its own sends: on shutdown it first
 //! waits until the destination sink has flushed the tasks the pipe sent into it,
 //! then closes the destination backend. A failed flush is the close error.
@@ -69,6 +74,9 @@ use futures_core::{Stream, ready};
 use futures_sink::Sink;
 use futures_util::SinkExt;
 use futures_util::TryStreamExt;
+
+/// How many tasks one poll moves before the destination is polled.
+const MAX_MOVES_PER_POLL: usize = 64;
 
 /// A pipe that transfers tasks from a source backend into a destination backend.
 ///
@@ -166,7 +174,13 @@ where
         cx: &mut Context<'_>,
         worker: &WorkerContext,
     ) -> Poll<Option<Result<Self::Task, Self::Error>>> {
+        let mut moves = 0;
         while !self.source_done {
+            if moves == MAX_MOVES_PER_POLL {
+                // Neither side registered a waker for the tasks still to move.
+                cx.waker().wake_by_ref();
+                break;
+            }
             match TaskSink::poll_ready(Pin::new(&mut self.into), cx) {
                 Poll::Ready(Ok(())) => {
                     trace!("poll_next: destination ready");
@@ -197,6 +211,7 @@ where
                     }
 
                     self.unflushed = true;
+                    moves += 1;
                     trace!("poll_next: task sent to destination");
                 }
                 Poll::Ready(Some(Err(e))) => {

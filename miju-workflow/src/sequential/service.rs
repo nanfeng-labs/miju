@@ -17,6 +17,7 @@ use crate::{
     SteppedService,
     sequential::{
         context::{StepContext, WorkflowContext},
+        delay::delay_deadline,
         router::{GoTo, StepResponse},
     },
 };
@@ -176,7 +177,7 @@ where
             let task = TaskBuilder::new(
                 B::Codec::encode(&codec, &next).map_err(|e| TaskSinkError::CodecError(e.into()))?,
             )
-            .run_after(delay)
+            .run_at_timestamp(delay_deadline(delay).map_err(TaskSinkError::CodecError)?)
             .task_id(task_id.clone())
             .metadata(&WorkflowContext {
                 step_index: ctx.current_step + 1,

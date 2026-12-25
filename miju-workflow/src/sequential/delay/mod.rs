@@ -2,9 +2,10 @@
 //!
 //! The backend must enforce the timestamp; these steps do not sleep. In-memory
 //! workflows deliver tasks immediately. A terminal delay finishes the workflow
-//! without scheduling another task.
+//! without scheduling another task. A delay whose end is not a valid timestamp
+//! fails the step with an error.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::SinkExt;
 use futures_util::{FutureExt, Sink, future::BoxFuture};
@@ -24,6 +25,18 @@ use crate::{
         step::{Layer, Stack, Step},
     },
 };
+
+/// The Unix timestamp at which a delay starting now ends.
+///
+/// Delays can be computed from task data, so one that is too long to schedule
+/// fails its task instead of panicking inside the worker.
+pub(super) fn delay_deadline(delay: Duration) -> Result<u64, BoxDynError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .checked_add(delay)
+        .map(|deadline| deadline.as_secs())
+        .ok_or_else(|| format!("a delay of {delay:?} is too long to schedule").into())
+}
 
 /// Layer that delays execution by a specified duration
 #[derive(Clone, Debug)]
@@ -223,7 +236,7 @@ where
                 .metadata(&WorkflowContext {
                     step_index: step_context.current_step + 1,
                 })
-                .run_after(delay_duration)
+                .run_at_timestamp(delay_deadline(delay_duration)?)
                 .build();
             step_context
                 .backend

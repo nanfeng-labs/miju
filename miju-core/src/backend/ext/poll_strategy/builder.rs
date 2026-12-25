@@ -18,10 +18,9 @@ use crate::backend::ext::poll_strategy::{
 ///
 /// Every poll drives all strategies, in the order they were added to the builder,
 /// so each of them keeps waking the worker whichever one is ready or exhausted.
-/// The combination is ready when at least one strategy is ready.
-///
-/// An exhausted strategy also counts as ready. Poll notifications are not
-/// forwarded to the child strategies. Clones share the same strategy state.
+/// It has an event when any strategy has one, and is exhausted when all of them are.
+/// Poll notifications are not forwarded to the child strategies. Clones share the
+/// same strategy state.
 #[derive(Clone, Default)]
 pub struct Strategy {
     strategies: Arc<std::sync::Mutex<Vec<BoxedPollStrategy>>>,
@@ -83,14 +82,20 @@ impl PollStrategy for Strategy {
     fn poll_drive(&mut self, cx: &mut Context<'_>, worker: &PollSnapshot) -> Poll<Option<()>> {
         // A strategy only arranges its next wakeup when it is driven, so a ready
         // or exhausted one must not keep the others from being driven.
-        let mut ready = false;
+        let (mut event, mut waiting) = (false, false);
         for strategy in self.strategies.lock().unwrap().iter_mut() {
-            ready |= strategy.poll_drive(cx, worker).is_ready();
+            match strategy.poll_drive(cx, worker) {
+                Poll::Ready(Some(())) => event = true,
+                Poll::Ready(None) => {}
+                Poll::Pending => waiting = true,
+            }
         }
-        if ready {
+        if event {
             Poll::Ready(Some(()))
-        } else {
+        } else if waiting {
             Poll::Pending
+        } else {
+            Poll::Ready(None)
         }
     }
 }

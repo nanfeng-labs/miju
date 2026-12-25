@@ -63,8 +63,8 @@
 //! On completion, an unset status becomes `Ok` or `InternalError`. A returned
 //! error is captured only while setting that previously unset status. An
 //! explicitly set status is preserved and skips this automatic capture. The
-//! transaction finishes and the previous scope span is restored. Readiness
-//! errors do not start transactions.
+//! transaction finishes and the previous scope span is restored, both on the hub used
+//! for the first poll. Readiness errors do not start transactions.
 //!
 //! # Scope isolation and cancellation
 //!
@@ -231,20 +231,13 @@ where
             .map_err(|e| SentryTaskError::Inner(e.into()))
         {
             Poll::Ready(res) => {
-                if let Some((transaction, parent_span, _)) = this.transaction.0.take() {
-                    if transaction.get_status().is_none() {
-                        let status = match &res {
-                            Ok(_) => protocol::SpanStatus::Ok,
-                            Err(err) => {
-                                sentry_core::capture_error(&err);
-                                protocol::SpanStatus::InternalError
-                            }
-                        };
-                        transaction.set_status(status);
+                this.transaction.finish(|| match &res {
+                    Ok(_) => protocol::SpanStatus::Ok,
+                    Err(err) => {
+                        sentry_core::capture_error(&err);
+                        protocol::SpanStatus::InternalError
                     }
-                    transaction.finish();
-                    sentry_core::configure_scope(|scope| scope.set_span(parent_span));
-                }
+                });
                 Poll::Ready(Ok(res?))
             }
             Poll::Pending => Poll::Pending,
@@ -252,12 +245,14 @@ where
     }
 }
 
-impl Drop for TransactionGuard {
-    fn drop(&mut self) {
+impl TransactionGuard {
+    /// Finishes the transaction on the hub of its first poll. The runtime may since
+    /// have moved the task to a thread whose current hub belongs to other tasks.
+    fn finish(&mut self, unset_status: impl FnOnce() -> protocol::SpanStatus) {
         if let Some((transaction, parent_span, hub)) = self.0.take() {
             let cleanup = async {
                 if transaction.get_status().is_none() {
-                    transaction.set_status(protocol::SpanStatus::Cancelled);
+                    transaction.set_status(unset_status());
                 }
                 transaction.finish();
                 hub.configure_scope(|scope| scope.set_span(parent_span));
@@ -269,6 +264,12 @@ impl Drop for TransactionGuard {
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()));
         }
+    }
+}
+
+impl Drop for TransactionGuard {
+    fn drop(&mut self) {
+        self.finish(|| protocol::SpanStatus::Cancelled);
     }
 }
 

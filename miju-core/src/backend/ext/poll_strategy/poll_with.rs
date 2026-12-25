@@ -63,7 +63,10 @@ where
     ) -> Poll<Option<Result<Self::Task, Self::Error>>> {
         let snapshot = self.poll_metrics.snapshot();
 
-        let _ = self.strategy.poll_drive(cx, &snapshot);
+        if self.strategy.poll_drive(cx, &snapshot) == Poll::Ready(Some(())) {
+            // The backend may be busy with a fetch that started before this event.
+            worker.request_poll();
+        }
 
         match self.backend.poll_next(cx, worker) {
             Poll::Ready(task) => {

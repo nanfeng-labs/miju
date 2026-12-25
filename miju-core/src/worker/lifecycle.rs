@@ -35,6 +35,9 @@ use crate::{
 #[cfg(feature = "task-context")]
 use crate::task::context::{TaskContext, TaskStateError, WaitForExecutionFuture};
 
+#[cfg(not(feature = "task-context"))]
+use crate::monitor::shutdown::Shutdown;
+
 /// A layer that tracks the lifecycle of tasks processed by a worker.
 ///
 /// The layer registers each task with the [`WorkerContext`] and wraps the
@@ -189,6 +192,8 @@ where
             task_ctx,
             #[cfg(not(feature = "task-context"))]
             task_ctx: (),
+            #[cfg(not(feature = "task-context"))]
+            killed: self.worker.kill_signal(),
             record_attempt: Some(attempt),
             task_status: status,
             finished: false,
@@ -234,6 +239,8 @@ pub struct LifecycleFuture<Fut> {
     task_execution: WaitForExecutionFuture,
     #[cfg(not(feature = "task-context"))]
     task_ctx: (),
+    #[cfg(not(feature = "task-context"))]
+    killed: Shutdown,
     worker: WorkerContext,
     record_attempt: Option<Attempt>,
     task_status: AtomicStatus,
@@ -316,8 +323,25 @@ where
             )))));
         }
 
+        #[cfg(not(feature = "task-context"))]
+        if this.killed.is_shutting_down() {
+            trace!("task.killed");
+            this.task_status.store(Status::Killed);
+            *this.finished = true;
+            return Poll::Ready(Err(Box::new(AbortError::new(
+                WorkerStateError::ShuttingDown,
+            ))));
+        }
+
         match this.fut.poll_unpin(cx).map(|res| res.map_err(Into::into)) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                #[cfg(not(feature = "task-context"))]
+                if this.killed.poll_shutdown(cx).is_ready() {
+                    // Killed since the check above: poll again to report it.
+                    cx.waker().wake_by_ref();
+                }
+                Poll::Pending
+            }
             Poll::Ready(res) => {
                 let new_status = match res {
                     Ok(_) => Status::Done,
