@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): keep every Monitor event handler ([#191](https://github.com/nanfeng-labs/miju/pull/191))
 - fix(core): run tasks while a pipe source is always ready ([#190](https://github.com/nanfeng-labs/miju/pull/190))
 - fix(core): ignore rejected duplicates in the circuit breaker ([#189](https://github.com/nanfeng-labs/miju/pull/189))
 - fix(core): pause workers that use a circuit breaker ([#188](https://github.com/nanfeng-labs/miju/pull/188))
