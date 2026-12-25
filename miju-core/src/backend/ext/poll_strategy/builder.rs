@@ -18,7 +18,7 @@ use crate::backend::ext::poll_strategy::{
 /// The strategies are polled in the order they were added to the builder
 /// In case of multiple strategies being ready at the same time, the first one added will be chosen
 ///
-/// An exhausted strategy also counts as ready. Poll notifications are not
+/// An exhausted strategy also counts as ready, without an event. Poll notifications are not
 /// forwarded to the child strategies. Clones share the same strategy state.
 #[derive(Clone, Default)]
 pub struct Strategy {
@@ -82,8 +82,8 @@ impl PollStrategy for Strategy {
     fn poll_drive(&mut self, cx: &mut Context<'_>, worker: &PollSnapshot) -> Poll<Option<()>> {
         // Priority order: first-added strategy wins if multiple are ready.
         for strategy in &mut self.strategies.lock().unwrap().iter_mut() {
-            if strategy.poll_drive(cx, worker).is_ready() {
-                return Poll::Ready(Some(()));
+            if let Poll::Ready(event) = strategy.poll_drive(cx, worker) {
+                return Poll::Ready(event);
             }
         }
         Poll::Pending

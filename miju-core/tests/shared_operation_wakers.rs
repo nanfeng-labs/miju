@@ -11,7 +11,7 @@ use miju_core::{
 use std::{
     convert::Infallible,
     future::Future,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -162,8 +162,8 @@ fn independent_futures_on_one_handle_both_receive_backend_notifications() {
             let handle = Mutex::new(shared);
             let (a, aw) = counter();
             let (b, bw) = counter();
-            let mut fa = Box::pin(poll_fn(|cx| poll(&mut handle.lock().unwrap(), first, cx)));
-            let mut fb = Box::pin(poll_fn(|cx| poll(&mut handle.lock().unwrap(), second, cx)));
+            let mut fa = pin!(poll_fn(|cx| poll(&mut handle.lock().unwrap(), first, cx)));
+            let mut fb = pin!(poll_fn(|cx| poll(&mut handle.lock().unwrap(), second, cx)));
             assert!(fa.as_mut().poll(&mut Context::from_waker(&aw)).is_pending());
             assert!(fb.as_mut().poll(&mut Context::from_waker(&bw)).is_pending());
             assert_eq!(a.0.load(Ordering::SeqCst), 0);
