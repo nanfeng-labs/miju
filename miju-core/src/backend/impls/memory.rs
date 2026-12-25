@@ -42,6 +42,7 @@
 //! - [`Backend`]
 //! - [`WorkerContext`]
 use crate::backend::finalize::Ephemeral;
+use crate::backend::turn::{Handle, NotifyOnDrop, Operation, Purpose, Submission, Turns};
 use crate::backend::{Backend, BackendConfig, TryNewBackend};
 use crate::error::BoxDynError;
 use crate::{
@@ -55,12 +56,11 @@ use futures_channel::mpsc::{SendError, UnboundedSender, unbounded};
 use futures_core::ready;
 use futures_sink::Sink;
 use futures_timer::Delay;
-use futures_util::lock::{Mutex, MutexGuard, OwnedMutexGuard};
+use futures_util::lock::{Mutex, OwnedMutexGuard};
 use futures_util::{FutureExt, SinkExt, Stream, StreamExt};
-use std::collections::HashSet;
 use std::{
     pin::Pin,
-    sync::{Arc, Mutex as SyncMutex},
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -141,14 +141,7 @@ impl<Args: Send + 'static> MemoryStorage<Args> {
         let sender = Box::new(ChannelSink(sender))
             as Box<dyn Sink<Task<Args>, Error = MemoryStorageError> + Send + Sync + Unpin>;
         Self {
-            sender: MemorySink {
-                inner: Arc::new(futures_util::lock::Mutex::new(sender)),
-                idempotency_keys: Default::default(),
-                unflushed_keys: Vec::new(),
-                lock_retry: None,
-                readiness: Default::default(),
-                ready: None,
-            },
+            sender: MemorySink::new(Arc::new(Mutex::new(sender))),
             receiver: receiver.boxed().into(),
         }
     }
@@ -210,89 +203,70 @@ type ArcMemorySink<Args> = Arc<
     Mutex<Box<dyn Sink<Task<Args>, Error = MemoryStorageError> + Send + Sync + Unpin + 'static>>,
 >;
 
-type ArcIdempotencySet = Arc<SyncMutex<HashSet<String>>>;
-
 /// Memory sink for sending tasks to the in-memory backend
+///
+/// Each handle gets the result of its own tasks. The underlying sink reports one
+/// result for everything since its last flush, so it holds the unflushed tasks of
+/// one handle at a time: a handle that needs the sink first completes the flush
+/// of the handle before it, which finds its result the next time it is used.
+/// Flushing a handle does not write what another handle fed. The tasks of a
+/// dropped handle are written by the next handle that uses the sink.
 ///
 /// Successful readiness reserves the next send for this handle. Other clones
 /// wait for send readiness until it sends, flushes, closes, or drops. Flushing
 /// or closing the sink does not wait for another handle's unused permit.
 /// The underlying sink mutex is not held between calls. Direct access to the
-/// sink passed to [`Self::new`] must coordinate readiness with these handles.
+/// sink passed to [`Self::new`] must coordinate readiness with these handles,
+/// and takes part in their results.
 ///
 /// A task that polls one handle ready must send through, flush, close, or drop
 /// that same handle before it awaits a send on another clone. Otherwise the
 /// second send waits for the first handle's permit, which that task can no
 /// longer release. [`SinkExt::send`], [`SinkExt::feed`], and
 /// [`SinkExt::send_all`] reserve and use readiness on one handle, so they
-/// release it before returning.
+/// release it before returning. A task that feeds two clones must also not need
+/// to run itself for the underlying sink to complete a flush.
 ///
 /// Lock contention during `start_send` returns [`MemoryStorageError::Other`]
-/// without submitting the task. Idempotency keys recorded by a handle stay
-/// provisional until its next successful flush: contention or an error from the
+/// without submitting the task, and so does `start_send` without readiness while
+/// another handle has unflushed tasks. Idempotency keys recorded by a handle stay
+/// provisional until its next successful flush: an error from the
 /// underlying sink before then releases them, so the tasks can be retried with
-/// the same keys. If the underlying sink stored a task before reporting the
-/// error, such a retry relies on that sink to deduplicate it.
+/// the same keys. If the underlying sink stored a task despite the error, or
+/// stores it later, such a retry relies on that sink to deduplicate it. A handle
+/// that submits a duplicate of another handle's unflushed task gets the result of
+/// that task.
 pub struct MemorySink<Args> {
     pub(super) inner: ArcMemorySink<Args>,
-    pub(super) idempotency_keys: ArcIdempotencySet,
-    unflushed_keys: Vec<String>,
+    turns: Arc<Turns>,
+    handle: Handle,
     lock_retry: Option<Delay>,
     readiness: Arc<Mutex<()>>,
     ready: Option<OwnedMutexGuard<()>>,
 }
 
+fn sink_is_busy() -> MemoryStorageError {
+    MemoryStorageError::Other("Memory sink is busy; task was not sent".into())
+}
+
+fn duplicate_not_stored() -> MemoryStorageError {
+    MemoryStorageError::Other(
+        "The task submitted earlier with the same idempotency key was not stored".into(),
+    )
+}
+
 impl<Args> MemorySink<Args> {
     /// Build a new memory sink given a sink
     pub fn new(sink: ArcMemorySink<Args>) -> Self {
+        let turns = Arc::new(Turns::default());
         Self {
             inner: sink,
-            idempotency_keys: Arc::new(SyncMutex::new(HashSet::new())),
-            unflushed_keys: Vec::new(),
+            handle: turns.handle(),
+            turns,
             lock_retry: None,
             readiness: Default::default(),
             ready: None,
         }
-    }
-
-    // A deferring sink may only write accepted tasks during readiness or flush,
-    // so those can fail after the keys were recorded. Releasing the keys keeps a
-    // retry from being dropped as a duplicate of a task that was never stored.
-    fn release_unflushed_keys(&mut self) {
-        if self.unflushed_keys.is_empty() {
-            return;
-        }
-        let mut keys = self.idempotency_keys.lock().unwrap();
-        for key in self.unflushed_keys.drain(..) {
-            keys.remove(&key);
-        }
-    }
-
-    fn settle_unflushed_keys(
-        &mut self,
-        result: &Poll<Result<(), MemoryStorageError>>,
-        flush: bool,
-    ) {
-        match result {
-            Poll::Ready(Err(_)) => self.release_unflushed_keys(),
-            Poll::Ready(Ok(())) if flush => self.unflushed_keys.clear(),
-            Poll::Ready(Ok(())) | Poll::Pending => {}
-        }
-    }
-
-    fn poll_lock(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<
-        MutexGuard<'_, Box<dyn Sink<Task<Args>, Error = MemoryStorageError> + Send + Sync + Unpin>>,
-    > {
-        if let Some(lock) = self.inner.try_lock() {
-            self.lock_retry = None;
-            return Poll::Ready(lock);
-        }
-
-        Self::poll_retry(&mut self.lock_retry, cx);
-        Poll::Pending
     }
 
     fn poll_retry(lock_retry: &mut Option<Delay>, cx: &mut Context<'_>) {
@@ -306,13 +280,80 @@ impl<Args> MemorySink<Args> {
         }
     }
 
-    fn poll_inner_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), MemoryStorageError>> {
-        let result = {
-            let mut lock = ready!(self.poll_lock(cx));
-            Pin::new(&mut *lock).poll_ready_unpin(cx)
+    fn poll_sink(
+        &mut self,
+        operation: Operation,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), MemoryStorageError>> {
+        let closes = operation == Operation::SinkClose;
+        // Closing goes on after an earlier error and reports it at the end.
+        if !closes {
+            self.turns.collect::<MemoryStorageError>(&mut self.handle)?;
+        }
+        // Keeps a send that was promised readiness from finding the sink locked.
+        let permit = if closes {
+            None
+        } else {
+            self.readiness.try_lock_owned()
         };
-        self.settle_unflushed_keys(&result, false);
-        result
+        if permit.is_none() && !closes {
+            let flushes = operation == Operation::SinkFlush;
+            if flushes && !self.handle.is_due() && !self.handle.has_failed() {
+                return Poll::Ready(Ok(()));
+            }
+            // The holder of the permit may be idle, and it does not flush what
+            // this handle left in the sink or submitted a duplicate of. A flush
+            // therefore goes on without the permit.
+            if !flushes {
+                Self::poll_retry(&mut self.lock_retry, cx);
+                return Poll::Pending;
+            }
+        }
+
+        let _notify = NotifyOnDrop::new(&self.turns.relay);
+        let Some(mut sink) = self.inner.try_lock() else {
+            Self::poll_retry(&mut self.lock_retry, cx);
+            return Poll::Pending;
+        };
+        self.lock_retry = None;
+        let purpose = match operation {
+            Operation::SinkFlush => Purpose::Flush,
+            Operation::SinkClose => Purpose::Close,
+            _ => Purpose::Send,
+        };
+        let turns = &self.turns;
+        turns.poll(&mut self.handle, operation, cx, |handle, cx| {
+            if !ready!(turns.poll_turn(handle, purpose, &mut **sink, cx))? {
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Ready(match operation {
+                Operation::SinkFlush => {
+                    let result = ready!(sink.poll_flush_unpin(cx));
+                    turns.finish(handle, result)
+                }
+                Operation::SinkClose => {
+                    let result = ready!(sink.poll_close_unpin(cx));
+                    turns.finish_close(handle, result)
+                }
+                _ => {
+                    let result = ready!(sink.poll_ready_unpin(cx));
+                    if result.is_ok() {
+                        self.ready = permit;
+                    } else {
+                        // The sink may have lost accepted tasks. Without their keys a
+                        // retry is not dropped as a duplicate of a task never stored.
+                        turns.release_keys();
+                    }
+                    result
+                }
+            })
+        })
+    }
+}
+
+impl<Args> Drop for MemorySink<Args> {
+    fn drop(&mut self) {
+        self.turns.drop_handle(&self.handle);
     }
 }
 
@@ -320,7 +361,6 @@ impl<Args> std::fmt::Debug for MemorySink<Args> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemorySink")
             .field("inner", &"<Sink>")
-            .field("idempotency_keys", &"<IdempotencySet>")
             .finish()
     }
 }
@@ -329,8 +369,8 @@ impl<Args> Clone for MemorySink<Args> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
-            idempotency_keys: Arc::clone(&self.idempotency_keys),
-            unflushed_keys: Vec::new(),
+            handle: self.turns.handle(),
+            turns: Arc::clone(&self.turns),
             lock_retry: None,
             readiness: Arc::clone(&self.readiness),
             ready: None,
@@ -346,36 +386,26 @@ impl<Args> Sink<Task<Args>> for MemorySink<Args> {
         if this.ready.is_some() {
             return Poll::Ready(Ok(()));
         }
-        let Some(permit) = this.readiness.try_lock_owned() else {
-            Self::poll_retry(&mut this.lock_retry, cx);
-            return Poll::Pending;
-        };
-        let result = this.poll_inner_ready(cx);
-        if matches!(result, Poll::Ready(Ok(()))) {
-            this.ready = Some(permit);
-        }
-        result
+        this.poll_sink(Operation::SinkReady, cx)
     }
 
     fn start_send(self: Pin<&mut Self>, mut item: Task<Args>) -> Result<(), Self::Error> {
         let this = self.get_mut();
+        let promised = this.ready.is_some();
         let permit = this
             .ready
             .take()
             .or_else(|| this.readiness.try_lock_owned());
-        let recorded = if let Some(key) = item.idempotency_key() {
-            let mut keys = this.idempotency_keys.lock().unwrap();
-
-            if keys.contains(key) {
-                return Ok(());
+        let (turns, handle) = (&this.turns, &mut this.handle);
+        let mut reservation = None;
+        if let Some(key) = item.idempotency_key() {
+            let permit = permit.is_some();
+            match turns.reserve_key(handle, key, permit, promised, duplicate_not_stored)? {
+                Submission::New(reserved) => reservation = Some(reserved),
+                Submission::Duplicate => return Ok(()),
+                Submission::Refused => return Err(sink_is_busy()),
             }
-
-            keys.insert(key.to_owned());
-            this.unflushed_keys.push(key.to_owned());
-            true
-        } else {
-            false
-        };
+        }
 
         if item.task_id().is_none() {
             let task = item
@@ -384,41 +414,27 @@ impl<Args> Sink<Task<Args>> for MemorySink<Args> {
             item = task.build();
         }
 
-        let result = match permit.as_ref().and_then(|_| this.inner.try_lock()) {
-            Some(mut sink) => Pin::new(&mut *sink).start_send_unpin(item),
-            None => Err(MemoryStorageError::Other(
-                "Memory sink is busy; task was not sent".into(),
-            )),
-        };
-        // Only this task missed the sink; earlier accepted tasks keep their keys.
-        if result.is_err() && recorded {
-            if let Some(key) = this.unflushed_keys.pop() {
-                this.idempotency_keys.lock().unwrap().remove(&key);
+        let _notify = NotifyOnDrop::new(&turns.relay);
+        if let Some(mut sink) = permit.as_ref().and_then(|_| this.inner.try_lock()) {
+            turns.collect::<MemoryStorageError>(handle)?;
+            // Without readiness, or after a close, it can be another handle's turn.
+            if turns.may_send(handle, promised) {
+                return turns.send(handle, reservation, || sink.start_send_unpin(item));
             }
         }
-        result
+        Err(sink_is_busy())
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
         drop(this.ready.take());
-        let result = {
-            let mut lock = ready!(this.poll_lock(cx));
-            Pin::new(&mut *lock).poll_flush_unpin(cx)
-        };
-        this.settle_unflushed_keys(&result, true);
-        result
+        this.poll_sink(Operation::SinkFlush, cx)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
         drop(this.ready.take());
-        let result = {
-            let mut lock = ready!(this.poll_lock(cx));
-            Pin::new(&mut *lock).poll_close_unpin(cx)
-        };
-        this.settle_unflushed_keys(&result, true);
-        result
+        this.poll_sink(Operation::SinkClose, cx)
     }
 }
 
@@ -447,10 +463,12 @@ impl<Args> Backend for MemoryStorage<Args> {
 
     fn poll_ready(
         &mut self,
-        cx: &mut Context<'_>,
+        _: &mut Context<'_>,
         _: &WorkerContext,
     ) -> Poll<Result<(), Self::Error>> {
-        self.sender.poll_inner_ready(cx)
+        // Only producers use the sender. A worker that polled it could take the
+        // result of a write.
+        Poll::Ready(Ok(()))
     }
 
     fn poll_next(
@@ -467,12 +485,13 @@ impl<Args> Backend for MemoryStorage<Args> {
 
     fn poll_close(
         &mut self,
-        cx: &mut Context<'_>,
+        _: &mut Context<'_>,
         _: &WorkerContext,
     ) -> Poll<Result<(), Self::Error>> {
         // Every `MemorySink` clone shares this sender, so closing it would end the
-        // queue for producers and for workers that share this storage. Flush only.
-        self.sender.poll_flush_unpin(cx)
+        // queue for producers and for workers that share this storage. Each
+        // producer flushes its own tasks.
+        Poll::Ready(Ok(()))
     }
 }
 

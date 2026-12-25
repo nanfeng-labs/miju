@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): give each handle of a shared sink its own write result ([#209](https://github.com/nanfeng-labs/miju/pull/209))
 - fix(core): contain destructor panics of futures dropped together ([#208](https://github.com/nanfeng-labs/miju/pull/208))
 - fix(core): wake every clone of a combined poll strategy ([#207](https://github.com/nanfeng-labs/miju/pull/207))
 - fix(core): drive every strategy of a combined poll strategy ([#206](https://github.com/nanfeng-labs/miju/pull/206))
@@ -57,6 +58,24 @@
 - deps(deps): bump sentry-tower from 0.49.5 to 0.49.6 ([#149](https://github.com/nanfeng-labs/miju/pull/149))
 - fix(deps): update url to 2.5.9 for RUSTSEC-2026-0592 ([#157](https://github.com/nanfeng-labs/miju/pull/157))
 - deps(deps): bump uuid from 1.29.0 to 1.29.2 ([#147](https://github.com/nanfeng-labs/miju/pull/147))
+
+### Changed
+
+**Upgrading: feed without flush.** Every handle of a `Shared` backend, and every
+clone of a `MemorySink`, now gets the result of its own tasks. A shared sink
+holds the unflushed tasks of one handle at a time, which changes what happens to
+a task that was fed but not flushed:
+
+- Another handle's flush no longer writes it, and a stopping worker of a
+  `MemoryStorage` no longer flushes it. Flush the handle that fed it.
+- A `Shared` handle may keep it in its own buffer. A worker sees it only after
+  that handle flushes, and dropping the handle loses it. One task that feeds two
+  handles must flush the second before it waits for those tasks.
+- `MemorySink::start_send` without a successful `poll_ready` is refused while
+  another clone has unflushed tasks.
+
+Handles write one after the other. With many producers, one flush for several
+tasks, as in `send_all` or `push_bulk`, is faster than one flush for each.
 
 ## [0.3.0](https://github.com/nanfeng-labs/miju/releases/tag/v0.3.0)
 
