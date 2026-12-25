@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): deliver events emitted through any context clone ([#197](https://github.com/nanfeng-labs/miju/pull/197))
 - fix(core): let the next worker register after an early close ([#196](https://github.com/nanfeng-labs/miju/pull/196))
 - fix(core): cap the event channel of a persistence layer ([#195](https://github.com/nanfeng-labs/miju/pull/195))
 - fix(core): do not lose a wakeup between Shared handles ([#194](https://github.com/nanfeng-labs/miju/pull/194))
