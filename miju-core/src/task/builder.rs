@@ -136,6 +136,10 @@ impl<Args> TaskBuilder<Args> {
     }
 
     /// Schedule the task to run at a specific SystemTime
+    ///
+    /// # Panics
+    ///
+    /// Panics if `time` is before the Unix epoch.
     pub fn run_at_time(mut self, time: SystemTime) -> Self {
         let timestamp = time
             .duration_since(UNIX_EPOCH)
@@ -146,6 +150,12 @@ impl<Args> TaskBuilder<Args> {
     }
 
     /// Schedule the task to run after a delay from now
+    ///
+    /// # Panics
+    ///
+    /// Panics if the resulting time cannot be represented. For a delay computed
+    /// from untrusted data, check it first and use
+    /// [`run_at_timestamp`](Self::run_at_timestamp).
     pub fn run_after(mut self, delay: Duration) -> Self {
         let now = SystemTime::now();
         let run_time = now + delay;
@@ -158,6 +168,10 @@ impl<Args> TaskBuilder<Args> {
     }
 
     /// Schedule the task to run in the specified number of seconds
+    ///
+    /// # Panics
+    ///
+    /// Panics if the resulting time cannot be represented.
     pub fn run_in_seconds(self, seconds: u64) -> Self {
         self.run_after(Duration::from_secs(seconds))
     }
