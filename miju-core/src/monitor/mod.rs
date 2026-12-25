@@ -160,6 +160,7 @@ use tower_service::Service;
 
 use crate::{
     backend::{Backend, BackendConfig, future::BoxSyncFuture},
+    contain::Contained,
     error::{BoxDynError, WorkerError},
     monitor::{context::MonitorContext, shutdown::Shutdown},
     task::Task,
@@ -621,7 +622,7 @@ impl Monitor {
     ) -> Result<(), MonitorError> {
         // `FuturesUnordered` only polls a worker whose waker fired, so every shutdown path
         // must wake the workers explicitly; `MonitorContext::shutdown` does that.
-        let mut workers = FuturesUnordered::from_iter(workers);
+        let mut workers = FuturesUnordered::from_iter(workers.into_iter().map(Contained::new));
         while let Some(result) = workers.next().await {
             if let Err(error) = result {
                 errors.push(error);

@@ -72,6 +72,7 @@ use crate::task::context::TaskContext;
 
 use crate::{
     backend::Backend,
+    contain::Contained,
     error::BoxDynError,
     task::{Task, from_request::FromRequest},
     worker::{
@@ -128,7 +129,7 @@ impl<T: Send + 'static> TaskRunner<T> {
         Err: Into<BoxDynError> + Send + 'static,
     {
         let fut = LongRunningFuture {
-            future,
+            future: Contained::new(future),
             #[cfg(feature = "task-context")]
             task: self.task.clone(),
             #[cfg(feature = "task-context")]
