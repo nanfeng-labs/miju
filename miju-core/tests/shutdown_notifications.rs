@@ -7,7 +7,7 @@ use miju_core::{
 };
 use std::{
     future::Future,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
@@ -132,7 +132,7 @@ fn earlier_monitor_snapshot_shuts_down_workers_registered_later() {
         assert_eq!(earlier.workers().len(), earlier_count);
         assert_eq!(current.workers().len(), 2);
         let count = Arc::new(Notifications::default());
-        let mut run = Box::pin(monitor.run());
+        let mut run = pin!(monitor.run());
         assert!(settle(run.as_mut(), &count).is_none());
         assert!(current.workers().iter().all(|worker| worker.is_running()));
         earlier.shutdown().unwrap();
