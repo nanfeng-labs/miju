@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(file-storage): remember null results after reopening a file ([#198](https://github.com/nanfeng-labs/miju/pull/198))
 - fix(core): deliver events emitted through any context clone ([#197](https://github.com/nanfeng-labs/miju/pull/197))
 - fix(core): let the next worker register after an early close ([#196](https://github.com/nanfeng-labs/miju/pull/196))
 - fix(core): cap the event channel of a persistence layer ([#195](https://github.com/nanfeng-labs/miju/pull/195))
