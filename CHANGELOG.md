@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): cap the event channel of a persistence layer ([#195](https://github.com/nanfeng-labs/miju/pull/195))
 - fix(core): do not lose a wakeup between Shared handles ([#194](https://github.com/nanfeng-labs/miju/pull/194))
 - fix(core): accept a send after Shared reported capacity ([#193](https://github.com/nanfeng-labs/miju/pull/193))
 - fix: contain panics raised while dropping a panic payload ([#192](https://github.com/nanfeng-labs/miju/pull/192))
