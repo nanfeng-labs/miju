@@ -39,6 +39,9 @@ impl Operation {
 struct WakeRelay {
     wakers: DashMap<(usize, Operation), Waker>,
     active: AtomicUsize,
+    // Changed only by read-modify-write operations. A notification that finds the
+    // relay active is then ordered before the last unlock's own check, which sees
+    // it; a plain store could still be on its way when that check runs.
     notified: AtomicBool,
 }
 
@@ -66,7 +69,7 @@ impl WakeRelay {
 
 impl ArcWake for WakeRelay {
     fn wake_by_ref(arc_self: &Arc<Self>) {
-        arc_self.notified.store(true, Ordering::Release);
+        arc_self.notified.swap(true, Ordering::AcqRel);
         arc_self.notify();
     }
 }
@@ -109,7 +112,7 @@ impl<'a, B> NotifyOnUnlock<'a, B> {
     // handles poll again once the operation ends, restoring the relay.
     fn management(inner: &'a Inner<B>) -> Self {
         let notify = Self::new(inner);
-        inner.relay.notified.store(true, Ordering::Release);
+        inner.relay.notified.swap(true, Ordering::AcqRel);
         notify
     }
 }
@@ -983,6 +986,66 @@ mod tests {
             };
             assert_eq!(task.args, expected);
         }
+    }
+
+    // Races the relay's two sides without the lock-waiter wakeups between them, which
+    // hide the reordering most of the time. A correct relay passes whatever the timing.
+    #[test]
+    fn notification_racing_with_the_last_unlock_is_not_lost() {
+        const RACES: usize = 512;
+        const ROUNDS: usize = 2_000;
+        let relays: Vec<_> = (0..RACES)
+            .map(|_| {
+                Arc::new(WakeRelay {
+                    wakers: DashMap::with_shard_amount(2),
+                    ..WakeRelay::default()
+                })
+            })
+            .collect();
+        let mut lost = 0;
+        let arrived = AtomicUsize::new(0);
+        let meet = |meeting: usize| {
+            arrived.fetch_add(1, Ordering::AcqRel);
+            let mut spins = 0;
+            while arrived.load(Ordering::Acquire) < 2 * meeting {
+                spins += 1;
+                if spins % 10_000 == 0 {
+                    std::thread::yield_now();
+                }
+                std::hint::spin_loop();
+            }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 0..ROUNDS {
+                    meet(2 * round + 1);
+                    // The sides drift past each other at a different point each round.
+                    (0..round * 7 % 97).for_each(|_| std::hint::spin_loop());
+                    for relay in &relays {
+                        relay.active.fetch_sub(1, Ordering::AcqRel);
+                        relay.notify();
+                    }
+                    meet(2 * round + 2);
+                }
+            });
+            for round in 0..ROUNDS {
+                for relay in &relays {
+                    relay.active.fetch_add(1, Ordering::AcqRel);
+                }
+                meet(2 * round + 1);
+                (0..round * 3 % 89).for_each(|_| std::hint::spin_loop());
+                for relay in &relays {
+                    ArcWake::wake_by_ref(relay);
+                }
+                meet(2 * round + 2);
+                // Whichever side came last has delivered the notification.
+                lost += relays
+                    .iter()
+                    .filter(|relay| relay.notified.swap(false, Ordering::AcqRel))
+                    .count();
+            }
+        });
+        assert_eq!(lost, 0);
     }
 
     #[test]
