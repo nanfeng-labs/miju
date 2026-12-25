@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): use the maximum delay when a backoff overflows ([#186](https://github.com/nanfeng-labs/miju/pull/186))
 - test: pin test futures on the stack for Clippy 1.101 ([#185](https://github.com/nanfeng-labs/miju/pull/185))
 - fix(workflow)!: run each graph join once, after its dependencies ([#184](https://github.com/nanfeng-labs/miju/pull/184))
 - fix(workflow): keep filter\_map values that serialize to null ([#183](https://github.com/nanfeng-labs/miju/pull/183))
