@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+- fix(core): run tasks while a pipe source is always ready ([#190](https://github.com/nanfeng-labs/miju/pull/190))
+- fix(core): ignore rejected duplicates in the circuit breaker ([#189](https://github.com/nanfeng-labs/miju/pull/189))
+- fix(core): pause workers that use a circuit breaker ([#188](https://github.com/nanfeng-labs/miju/pull/188))
+- fix(core): open the circuit only after consecutive failures ([#187](https://github.com/nanfeng-labs/miju/pull/187))
+- fix(core): use the maximum delay when a backoff overflows ([#186](https://github.com/nanfeng-labs/miju/pull/186))
+- test: pin test futures on the stack for Clippy 1.101 ([#185](https://github.com/nanfeng-labs/miju/pull/185))
+- fix(workflow)!: run each graph join once, after its dependencies ([#184](https://github.com/nanfeng-labs/miju/pull/184))
+- fix(workflow): keep filter\_map values that serialize to null ([#183](https://github.com/nanfeng-labs/miju/pull/183))
+- fix(core): apply the Monitor terminator to every shutdown ([#182](https://github.com/nanfeng-labs/miju/pull/182))
+- fix(core): end every Shared handle when its backend ends ([#181](https://github.com/nanfeng-labs/miju/pull/181))
+- fix(core): keep a stop that races with start, pause or resume ([#180](https://github.com/nanfeng-labs/miju/pull/180))
+- fix(core): fetch again when a notification arrives during a fetch ([#179](https://github.com/nanfeng-labs/miju/pull/179))
 - fix(ci): handle Dependabot updates ([#178](https://github.com/nanfeng-labs/miju/pull/178))
 - fix(core): park an idle Persisted worker after an empty asynchronous fetch ([#172](https://github.com/nanfeng-labs/miju/pull/172))
 - fix(core): keep stream and future poll strategies waking after each event ([#171](https://github.com/nanfeng-labs/miju/pull/171))

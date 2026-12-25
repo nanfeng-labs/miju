@@ -368,11 +368,16 @@ where
                     .map(|step| self.service.call(step));
                 async move {
                     let res = fut?.await.map_err(|e| e.into())?;
-                    Ok(GoTo::Break(StepResponse {
+                    let response = StepResponse {
                         result: to_value(&res)
                             .map_err(|e| TaskSinkError::CodecError::<Err>(e.into()))?,
                         next_task_id: None,
-                    }))
+                    };
+                    // A null `Break` already means that the element was discarded.
+                    if res.is_some() && response.result.is_null() {
+                        return Ok(GoTo::Next(response));
+                    }
+                    Ok(GoTo::Break(response))
                 }
                 .boxed()
             }
@@ -389,10 +394,15 @@ where
                         .collect::<Result<Vec<_>, _>>()?;
                     let mut res = Vec::new();
                     for result in results {
-                        if let GoTo::Break(value) = result.take()? {
-                            if let Some(output) = from_value::<Option<Output>>(value.result)? {
-                                res.push(output);
+                        match result.take()? {
+                            GoTo::Break(value) => {
+                                res.extend(from_value::<Option<Output>>(value.result)?);
                             }
+                            // A kept value whose JSON form is null.
+                            GoTo::Next(value) if value.result.is_null() => {
+                                res.push(from_value(value.result)?);
+                            }
+                            _ => {}
                         }
                     }
                     if res.is_empty() {
@@ -487,10 +497,14 @@ impl<Start, C, L, I: IntoIterator<Item = C>, B: Backend> SteppedFlow<Start, I, B
     /// [`GoTo::Break`] with an empty array and skips subsequent steps. A terminal
     /// nonempty collection returns [`GoTo::Done`], which does not retain outputs.
     ///
+    /// An element task records its result as [`GoTo::Break`], with null for a
+    /// discarded element. A kept value that serializes to null, such as `Some(())`
+    /// or `Some(None)`, is recorded as [`GoTo::Next`] with null instead.
+    ///
     /// Missing or invalid filter-state metadata starts a new collection. An
     /// invalid element payload returns a decoding error. Result-stream errors,
-    /// child-result errors, and malformed collected values propagate. Collected
-    /// transitions other than [`GoTo::Break`] are currently skipped.
+    /// child-result errors, and malformed collected values propagate. Other
+    /// collected transitions are currently skipped.
     ///
     /// ```rust
     /// use miju_core::backend::ext::shared::Shared;
