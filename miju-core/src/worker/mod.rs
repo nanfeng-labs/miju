@@ -340,8 +340,8 @@ where
     /// Dropping it drops owned in-flight futures and marks that context
     /// terminated, without further backend-close polling. Teardown itself emits
     /// no Stop/Exit events. Unpolled streams and failed starts do not terminate
-    /// an existing execution that shares the context. Separately spawned work
-    /// may continue.
+    /// an existing execution that shares the context. A failed start yields its
+    /// error once and ends the stream. Separately spawned work may continue.
     ///
     /// Backend errors are yielded as `Err` items. Keeping the stream alive
     /// retains execution ownership; [`run`](Self::run) instead returns on the

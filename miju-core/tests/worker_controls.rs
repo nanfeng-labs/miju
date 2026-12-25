@@ -383,3 +383,29 @@ fn worker_exits_after_stop_races_with_pause() {
         );
     }
 }
+
+#[test]
+fn a_rejected_start_reports_its_error_once_and_ends_the_stream() {
+    let context = WorkerContext::new("owner");
+    let worker = || {
+        WorkerBuilder::new(&context)
+            .backend(MemoryStorage::<u32>::new())
+            .build(|_: u32| async {})
+            .stream()
+    };
+    let mut owner = worker();
+    assert!(matches!(
+        owner.next().now_or_never(),
+        Some(Some(Ok(Event::Start)))
+    ));
+    let mut rejected = worker();
+    assert!(matches!(
+        rejected.next().now_or_never(),
+        Some(Some(Err(WorkerError::StateError(
+            WorkerStateError::AlreadyStarted
+        ))))
+    ));
+    assert!(matches!(rejected.next().now_or_never(), Some(None)));
+    drop(rejected);
+    assert!(context.is_running(), "the owner keeps running");
+}

@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): end a worker stream whose start was rejected ([#203](https://github.com/nanfeng-labs/miju/pull/203))
 - fix(sentry): report a finished task to the hub it started on ([#202](https://github.com/nanfeng-labs/miju/pull/202))
 - fix(workflow): report delays that are too long to schedule ([#201](https://github.com/nanfeng-labs/miju/pull/201))
 - fix(file-storage): keep a task's own queue in shared stores ([#200](https://github.com/nanfeng-labs/miju/pull/200))
