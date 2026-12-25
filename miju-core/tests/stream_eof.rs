@@ -232,10 +232,7 @@ fn exhausted_stream_strategy_keeps_first_child_priority() {
     let snapshot = PollSnapshot::new();
     let mut cx = Context::from_waker(Waker::noop());
     for _ in 0..2 {
-        assert_eq!(
-            strategy.poll_drive(&mut cx, &snapshot),
-            Poll::Ready(Some(()))
-        );
+        assert_eq!(strategy.poll_drive(&mut cx, &snapshot), Poll::Ready(None));
     }
     assert_eq!(later_polls.load(Ordering::SeqCst), 0);
 }

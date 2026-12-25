@@ -337,7 +337,7 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
         line_id: usize,
         result: serde_json::Value,
     ) -> Result<(), FileStorageError<A>> {
-        self.set_result_inner(line_id, result, false)
+        self.set_result_inner(line_id, result, None, false)
     }
 
     /// Without `wait_for_clones`, a clone holding the entry or pending-change
@@ -346,6 +346,7 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
         &mut self,
         line_id: usize,
         result: serde_json::Value,
+        attempt: Option<usize>,
         wait_for_clones: bool,
     ) -> Result<(), FileStorageError<A>> {
         {
@@ -372,7 +373,9 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
                     .map_err(|_| FileStorageError::WouldBlockLock)?
             };
             let mut updated = entry.clone();
+            updated.null_result = result.is_null();
             updated.result = Some(result);
+            updated.attempt = attempt.unwrap_or(updated.attempt);
 
             // Serialize the updated entry through the adapter's native Line type.
             let line = A::from_entry(&updated).map_err(FileStorageError::AdapterError)?;
@@ -585,11 +588,13 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
             let line = adapter
                 .deserialize(trimmed)
                 .map_err(FileStorageError::AdapterError)?;
-            entries.push(
-                adapter
-                    .to_entry(line)
-                    .map_err(FileStorageError::AdapterError)?,
-            );
+            let mut entry = adapter
+                .to_entry(line)
+                .map_err(FileStorageError::AdapterError)?;
+            if entry.null_result && entry.result.is_none() {
+                entry.result = Some(Value::Null);
+            }
+            entries.push(entry);
         }
         Ok(entries)
     }
@@ -792,15 +797,25 @@ impl CsvAdapter {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    fn decode_result(encoded: &str) -> io::Result<Option<Value>> {
-        let mut values: Vec<Value> = Self::decode_cell(encoded, "invalid CSV result")?;
-        if values.len() > 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid CSV result",
-            ));
+    /// Zero elements mark a pending task, so a stored JSON null stays distinct.
+    /// Versions without the second element reject such a cell when they open the
+    /// file, where a separate column would make them write misaligned rows.
+    fn encode_result(result: Option<&Value>, attempt: usize) -> io::Result<String> {
+        match result {
+            Some(result) if attempt > 0 => Self::encode_cell(&(result, attempt)),
+            _ => Self::encode_cell(result.as_slice()),
         }
-        Ok(values.pop())
+    }
+
+    fn decode_result(encoded: &str) -> io::Result<(Option<Value>, usize)> {
+        const INVALID: &str = "invalid CSV result";
+        let mut values = Self::decode_cell::<Vec<Value>>(encoded, INVALID)?.into_iter();
+        let result = values.next();
+        let attempt = values.next().map_or(Ok(0), serde_json::from_value)?;
+        if values.next().is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, INVALID));
+        }
+        Ok((result, attempt))
     }
 
     fn encode_id(id: &TaskId) -> io::Result<String> {
@@ -876,7 +891,8 @@ impl CsvAdapter {
         }
         if !columns.iter().any(|column| column == "result_v1") {
             if let Some(encoded) = line.remove("result_v1") {
-                let result = Self::decode_result(&encoded)?.unwrap_or(Value::Null);
+                let (result, _) = Self::decode_result(&encoded)?;
+                let result = result.unwrap_or(Value::Null);
                 line.extend(util::from_value(Some("result"), &result));
             }
         }
@@ -954,7 +970,7 @@ impl Adapter for CsvAdapter {
     fn to_entry(&self, line: Self::Line) -> Result<RawTask, Self::Error> {
         let args = util::to_value(Some("args"), &line);
 
-        let result = if let Some(encoded) = line.get("result_v1") {
+        let (result, attempt) = if let Some(encoded) = line.get("result_v1") {
             Self::decode_result(encoded)?
         } else {
             let header = self
@@ -970,8 +986,10 @@ impl Adapter for CsvAdapter {
                     "missing CSV result",
                 ));
             }
-            line.contains_key("result")
-                .then(|| util::to_value(Some("result"), &line))
+            let result = line
+                .contains_key("result")
+                .then(|| util::to_value(Some("result"), &line));
+            (result, 0)
         };
 
         let idempotency_key = line.get("idempotency_key").cloned();
@@ -1011,8 +1029,10 @@ impl Adapter for CsvAdapter {
             task_id,
             args,
             ctx,
+            null_result: result.as_ref().is_some_and(Value::is_null),
             result,
             idempotency_key,
+            attempt,
         })
     }
 
@@ -1025,8 +1045,7 @@ impl Adapter for CsvAdapter {
 
         line.extend(args);
 
-        // A zero/one-element array distinguishes pending from a stored JSON null.
-        let result = Self::encode_cell(entry.result.as_slice())?;
+        let result = Self::encode_result(entry.result.as_ref(), entry.attempt)?;
         line.insert("result_v1".to_owned(), result);
 
         if let Some(idempotency_key) = &entry.idempotency_key {
@@ -1102,7 +1121,7 @@ where
             };
             // A failed acknowledgement is not retried, so wait for clones
             // instead of losing the result.
-            this.set_result_inner(line_id, val, true)?;
+            this.set_result_inner(line_id, val, Some(ctx.attempt()), true)?;
             Ok(())
         };
 
@@ -1149,16 +1168,9 @@ where
                                 Some(Err(FileStorageError::PoisonedLock))
                             }
                             Ok(vault) => vault.iter().find_map(|value| {
-                                let attempt = value
-                                    .ctx
-                                    .get("attempt")
-                                    .map(FromStr::from_str)
-                                    .transpose()
-                                    .unwrap_or_default()
-                                    .unwrap_or_default();
                                 let task_id = value.task_id.clone();
                                 if state.pending_tasks.contains(&task_id) {
-                                    Some(Ok((task_id, value.result.clone()?, attempt)))
+                                    Some(Ok((task_id, value.result.clone()?, value.attempt)))
                                 } else {
                                     None
                                 }
@@ -1218,13 +1230,7 @@ where
                 .iter()
                 .find(|s| s.task_id == task_id)
             {
-                let attempt = value
-                    .ctx
-                    .get("attempt")
-                    .map(FromStr::from_str)
-                    .transpose()
-                    .unwrap_or_default()
-                    .unwrap_or_default();
+                let attempt = value.attempt;
                 if value.result.is_none() {
                     results.push(TaskResult {
                         task_id: task_id.clone(),
@@ -1418,7 +1424,7 @@ mod tests {
         );
         for wait_for_clones in [false, true] {
             assert!(matches!(
-                store.set_result_inner(0, serde_json::json!({"Ok": 2}), wait_for_clones),
+                store.set_result_inner(0, serde_json::json!({"Ok": 2}), None, wait_for_clones),
                 Err(FileStorageError::WouldBlockLock)
             ));
         }
@@ -1899,7 +1905,9 @@ mod tests {
             args: serde_json::json!({"text": "comma, newline\n"}),
             ctx: MetadataStore::default(),
             result: None,
+            null_result: false,
             idempotency_key: None,
+            attempt: 0,
         };
         let mut file = NamedTempFile::new().unwrap();
         let adapter = JsonAdapter;
