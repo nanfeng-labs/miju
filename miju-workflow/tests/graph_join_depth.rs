@@ -1,5 +1,4 @@
-//! A join runs in its deepest predecessor's task, and fails loudly when that
-//! task cannot know every predecessor's task ID.
+//! A join runs once however long the branches that lead to it are.
 
 use std::{
     sync::{Arc, Mutex},
@@ -105,8 +104,7 @@ async fn join_across_unequal_branches_runs_once_for_any_node_order() {
 
 #[tokio::test]
 async fn join_reached_directly_and_through_a_descendant_runs_once() {
-    // `a -> mid -> join` and `a -> join`: the join runs in `mid`'s task, which
-    // must know the task that ran `a`.
+    // `a -> mid -> join` and `a -> join`.
     for below_entry in [false, true] {
         let graph = GraphFlow::<Backend>::new("transitive");
         // Both join dependencies stay builders, so connect edges on clones.
@@ -133,10 +131,10 @@ async fn join_reached_directly_and_through_a_descendant_runs_once() {
 }
 
 #[tokio::test]
-async fn join_without_a_recorded_predecessor_id_reports_an_error() {
-    // The deepest predecessor descends from `x`, but `c` gets its task ID later in
-    // the other branch, so the join cannot locate `c`'s result.
-    let graph = GraphFlow::<Backend>::new("unrecorded");
+async fn join_below_two_long_branches_runs_once() {
+    // `c` and `z` are enqueued in different branches, which must agree on their
+    // task IDs beforehand.
+    let graph = GraphFlow::<Backend>::new("long-branches");
     let entry = graph.add_task(|value: u32| async move { value });
     let b = graph
         .add_task(|value: u32| async move { value })
@@ -163,11 +161,41 @@ async fn join_without_a_recorded_predecessor_id_reports_an_error() {
         .depends_on((&c, &z));
 
     let (joined, errors) = run(graph, joined).await;
-    assert!(joined.is_empty());
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.contains("Missing TaskId for incoming node")),
-        "{errors:?}"
-    );
+    assert_eq!(joined, vec![(7, 7)]);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[tokio::test]
+async fn a_failed_branch_is_reported_and_keeps_its_join_from_running() {
+    for failing in [0, 1] {
+        let graph = GraphFlow::<Backend>::new("failed-branch");
+        let entry = graph.add_task(|value: u32| async move { value });
+        let branch = |index: usize| {
+            graph
+                .add_task(move |value: u32| async move {
+                    if index == failing {
+                        Err("branch failed".to_owned())
+                    } else {
+                        Ok(value)
+                    }
+                })
+                .depends_on(&entry)
+        };
+        let (left, right) = (branch(0), branch(1));
+        let joined = Arc::new(Mutex::new(Vec::new()));
+        let record = joined.clone();
+        let _join = graph
+            .add_task(move |(left, right): (u32, u32)| {
+                record.lock().unwrap().push((left, right));
+                async move { left + right }
+            })
+            .depends_on((&left, &right));
+
+        let (joined, errors) = run(graph, joined).await;
+        assert!(joined.is_empty(), "failing={failing}");
+        // The branch itself, and the check that found it failed.
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("branch failed"), "{errors:?}");
+        assert!(errors[1].contains("adjacent node failed"), "{errors:?}");
+    }
 }

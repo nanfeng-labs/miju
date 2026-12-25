@@ -263,11 +263,12 @@ async fn handler_failure_is_stored_and_reported_as_a_stream_error() {
             .is_err()
     );
     assert!(stream.next().await.is_none());
-    assert!(
-        WaitForCompletion::<u32>::check_status(&mut backend, [id])
-            .await
-            .is_err()
-    );
+    let results = WaitForCompletion::<u32>::check_status(&mut backend, [id.clone()])
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].task_id, id);
+    assert_eq!(results[0].result, Err("handler failed".to_owned()));
 }
 
 #[derive(Debug)]
@@ -315,11 +316,11 @@ async fn serialization_failure_is_stored_and_wakes_result_waiters() {
         .unwrap_err();
     assert!(observed.to_string().contains(&error.to_string()));
     assert!(stream.next().await.is_none());
-    assert!(
-        WaitForCompletion::<u32>::check_status(&mut backend, [id])
-            .await
-            .is_err()
-    );
+    let results = WaitForCompletion::<u32>::check_status(&mut backend, [id])
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].result, Err(error.to_string()));
 }
 
 #[tokio::test]
