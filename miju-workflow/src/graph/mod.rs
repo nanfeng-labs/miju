@@ -7,8 +7,8 @@
 //! inspect the topology. Construction does not invoke handlers or schedule tasks.
 //! Passing a graph to a worker builds a [`RootGraphService`] through
 //! [`IntoWorkerService`](miju_core::worker::service::IntoWorkerService).
-//! That service executes the current node, enqueues successors and waits for
-//! stored dependency results at fan-in nodes.
+//! That service executes the current node and enqueues its successors. A join is
+//! enqueued once the results of all its dependencies are stored.
 //!
 //! [`GraphFlowContext`] records progress, while
 //! [`GraphNodeResponse`](response::GraphNodeResponse) describes node outcomes.

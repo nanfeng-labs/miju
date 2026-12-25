@@ -8,7 +8,7 @@ use miju_core::{
 };
 use std::{
     future::Future,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -77,7 +77,7 @@ fn cancellation_must_not_strand_external_owner(
             .poll(&mut Context::from_waker(&stale_waker))
             .is_pending()
     );
-    let mut external = Box::pin(shared.clone().lock_owned());
+    let mut external = pin!(shared.clone().lock_owned());
     assert!(
         external
             .as_mut()
@@ -145,7 +145,7 @@ fn dropping_entire_sink_allows_external_waiter_to_proceed() {
             .poll(&mut Context::from_waker(&stale_waker))
             .is_pending()
     );
-    let mut external = Box::pin(shared.clone().lock_owned());
+    let mut external = pin!(shared.clone().lock_owned());
     assert!(
         external
             .as_mut()

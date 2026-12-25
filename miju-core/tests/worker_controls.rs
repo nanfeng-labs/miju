@@ -1,4 +1,4 @@
-//! Repeated stop/kill preserve terminal state and cancel every tracked task.
+//! Repeated and concurrent controls keep an accepted stop; kill cancels every tracked task.
 
 use futures_util::{FutureExt, StreamExt};
 #[cfg(feature = "task-context")]
@@ -259,6 +259,129 @@ fn pause_resume_stop_guards_and_valid_transitions() {
     context.kill().unwrap();
     assert!(context.is_terminated());
     println!("sequential valid transitions and invalid-state controls pass");
+}
+
+/// Runs `first` and `second` on two threads against clones of each prepared
+/// context, meeting before every pair, and counts the contexts left `broken`.
+fn race_controls(
+    prepare: fn() -> WorkerContext,
+    first: fn(&mut WorkerContext) -> bool,
+    second: fn(&mut WorkerContext) -> bool,
+    broken: fn(&WorkerContext, bool, bool) -> bool,
+) -> usize {
+    const PAIRS: usize = 4_000;
+    let mut hits = 0;
+    for _ in 0..25 {
+        let contexts: Vec<_> = (0..PAIRS).map(|_| prepare()).collect();
+        let arrivals: Vec<_> = (0..PAIRS).map(|_| AtomicUsize::new(0)).collect();
+        let run = |control: fn(&mut WorkerContext) -> bool| {
+            contexts
+                .iter()
+                .zip(&arrivals)
+                .map(|(context, arrived)| {
+                    arrived.fetch_add(1, Ordering::SeqCst);
+                    while arrived.load(Ordering::SeqCst) < 2 {
+                        std::hint::spin_loop();
+                    }
+                    control(&mut context.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| run(first));
+            let b = scope.spawn(|| run(second));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        hits += (0..PAIRS)
+            .filter(|&i| broken(&contexts[i], a[i], b[i]))
+            .count();
+    }
+    hits
+}
+
+fn started() -> WorkerContext {
+    let mut context = WorkerContext::new("race");
+    context.start().unwrap();
+    context
+}
+
+#[test]
+fn concurrent_pause_cannot_undo_an_accepted_stop() {
+    let lost = race_controls(
+        started,
+        |context| context.pause().is_ok(),
+        |context| context.stop().is_ok(),
+        |context, _, stopped| stopped && !context.is_shutting_down(),
+    );
+    println!("pause-vs-stop: lost stops={lost}");
+    assert_eq!(lost, 0, "a concurrent pause overwrote an accepted stop");
+}
+
+#[test]
+fn concurrent_resume_cannot_undo_an_accepted_stop() {
+    let lost = race_controls(
+        || {
+            let context = started();
+            context.pause().unwrap();
+            context
+        },
+        |context| context.resume().is_ok(),
+        |context| context.stop().is_ok(),
+        |context, _, stopped| stopped && !context.is_shutting_down(),
+    );
+    println!("resume-vs-stop: lost stops={lost}");
+    assert_eq!(lost, 0, "a concurrent resume overwrote an accepted stop");
+}
+
+#[test]
+fn concurrent_starts_admit_exactly_one_owner() {
+    let wrong = race_controls(
+        || WorkerContext::new("race"),
+        |context| context.start().is_ok(),
+        |context| context.start().is_ok(),
+        |_, first, second| first == second,
+    );
+    println!("start-vs-start: wrong owner counts={wrong}");
+    assert_eq!(wrong, 0, "concurrent starts must admit exactly one owner");
+}
+
+#[test]
+fn worker_exits_after_stop_races_with_pause() {
+    for _ in 0..2_000 {
+        let context = WorkerContext::new("pause-stop-exit");
+        let mut stream = WorkerBuilder::new(&context)
+            .backend(MemoryStorage::<u32>::new())
+            .build(|_: u32| async {})
+            .stream();
+        assert!(matches!(
+            stream.next().now_or_never(),
+            Some(Some(Ok(Event::Start)))
+        ));
+        assert!(stream.next().now_or_never().is_none());
+        let arrived = AtomicUsize::new(0);
+        let meet = || {
+            arrived.fetch_add(1, Ordering::SeqCst);
+            while arrived.load(Ordering::SeqCst) < 2 {
+                std::hint::spin_loop();
+            }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                meet();
+                let _ = context.pause();
+            });
+            meet();
+            context.stop().unwrap();
+        });
+        let events: Vec<_> = std::iter::from_fn(|| stream.next().now_or_never().flatten())
+            .take(8)
+            .collect();
+        assert!(
+            matches!(events.last(), Some(Ok(Event::Exit))),
+            "accepted stop must let the worker exit: state={}, events={events:?}",
+            context.state()
+        );
+    }
 }
 
 #[test]
