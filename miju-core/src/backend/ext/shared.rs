@@ -126,7 +126,10 @@ impl<B> Drop for NotifyOnUnlock<'_, B> {
 ///
 /// Each handle owns its codec clone and pending-send buffer. Sink `poll_ready`,
 /// `poll_flush`, and `poll_close` drain that buffer before delegating to the
-/// underlying backend. Because other handles still use that backend, `poll_close`
+/// underlying backend. `start_send` uses the buffer when another handle holds the
+/// backend or has taken the capacity reported by `poll_ready`, so a send that
+/// follows readiness is not rejected for lack of capacity.
+/// Because other handles still use that backend, `poll_close`
 /// flushes it instead of closing it, and may wait for backpressure like `poll_flush`.
 /// When the backend ends its input, every handle reports the end without polling
 /// the backend for tasks again.
@@ -337,11 +340,15 @@ where
         let _notify;
         if let Some(mut guard) = this.inner.backend.try_lock() {
             _notify = NotifyOnUnlock::new(&this.inner);
-            guard.start_send_unpin(item)
-        } else {
-            this.sink.push_back(item);
-            Ok(())
+            // Another handle may have used the capacity this handle was told about.
+            let waker = waker_ref(&this.inner.relay);
+            if let Poll::Ready(ready) = guard.poll_ready_unpin(&mut Context::from_waker(&waker)) {
+                ready?;
+                return guard.start_send_unpin(item);
+            }
         }
+        this.sink.push_back(item);
+        Ok(())
     }
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
