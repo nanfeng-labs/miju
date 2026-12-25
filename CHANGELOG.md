@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): drive every strategy of a combined poll strategy ([#206](https://github.com/nanfeng-labs/miju/pull/206))
 - fix(core): use one worker name for all calls of a Persisted driver ([#205](https://github.com/nanfeng-labs/miju/pull/205))
 - fix(core): cancel running tasks on kill without task-context ([#204](https://github.com/nanfeng-labs/miju/pull/204))
 - fix(core): end a worker stream whose start was rejected ([#203](https://github.com/nanfeng-labs/miju/pull/203))

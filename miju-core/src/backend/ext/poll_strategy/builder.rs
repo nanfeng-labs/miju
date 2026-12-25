@@ -15,11 +15,12 @@ use crate::backend::ext::poll_strategy::{
 };
 
 /// A polling strategy that combines multiple strategies
-/// The strategies are polled in the order they were added to the builder
-/// In case of multiple strategies being ready at the same time, the first one added will be chosen
 ///
-/// An exhausted strategy also counts as ready, without an event. Poll notifications are not
-/// forwarded to the child strategies. Clones share the same strategy state.
+/// Every poll drives all strategies, in the order they were added to the builder,
+/// so each of them keeps waking the worker whichever one is ready or exhausted.
+/// It has an event when any strategy has one, and is exhausted when all of them are.
+/// Poll notifications are not forwarded to the child strategies. Clones share the
+/// same strategy state.
 #[derive(Clone, Default)]
 pub struct Strategy {
     strategies: Arc<std::sync::Mutex<Vec<BoxedPollStrategy>>>,
@@ -35,8 +36,7 @@ impl Strategy {
     }
 
     /// Apply a polling strategy to the builder
-    /// Strategies are executed in the order they are added, with the first strategy having the highest priority
-    /// In case of multiple strategies being ready at the same time, the first one added will be chosen
+    /// Strategies are driven in the order they are added
     #[must_use]
     pub fn apply<S>(self, strategy: S) -> Self
     where
@@ -80,12 +80,22 @@ impl std::fmt::Debug for Strategy {
 
 impl PollStrategy for Strategy {
     fn poll_drive(&mut self, cx: &mut Context<'_>, worker: &PollSnapshot) -> Poll<Option<()>> {
-        // Priority order: first-added strategy wins if multiple are ready.
-        for strategy in &mut self.strategies.lock().unwrap().iter_mut() {
-            if let Poll::Ready(event) = strategy.poll_drive(cx, worker) {
-                return Poll::Ready(event);
+        // A strategy only arranges its next wakeup when it is driven, so a ready
+        // or exhausted one must not keep the others from being driven.
+        let (mut event, mut waiting) = (false, false);
+        for strategy in self.strategies.lock().unwrap().iter_mut() {
+            match strategy.poll_drive(cx, worker) {
+                Poll::Ready(Some(())) => event = true,
+                Poll::Ready(None) => {}
+                Poll::Pending => waiting = true,
             }
         }
-        Poll::Pending
+        if event {
+            Poll::Ready(Some(()))
+        } else if waiting {
+            Poll::Pending
+        } else {
+            Poll::Ready(None)
+        }
     }
 }

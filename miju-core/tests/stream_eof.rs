@@ -215,7 +215,7 @@ fn stream_strategy_clones_preserve_their_exhaustion_state() {
 }
 
 #[test]
-fn exhausted_stream_strategy_keeps_first_child_priority() {
+fn exhausted_stream_strategy_is_not_polled_again_and_keeps_later_strategies_driven() {
     let mut ended = false;
     let source = stream::poll_fn(move |_| {
         assert!(!ended, "combined stream polled after EOF");
@@ -232,7 +232,11 @@ fn exhausted_stream_strategy_keeps_first_child_priority() {
     let snapshot = PollSnapshot::new();
     let mut cx = Context::from_waker(Waker::noop());
     for _ in 0..2 {
-        assert_eq!(strategy.poll_drive(&mut cx, &snapshot), Poll::Ready(None));
+        let polls = later_polls.load(Ordering::SeqCst);
+        assert_eq!(
+            strategy.poll_drive(&mut cx, &snapshot),
+            Poll::Ready(Some(()))
+        );
+        assert!(later_polls.load(Ordering::SeqCst) > polls);
     }
-    assert_eq!(later_polls.load(Ordering::SeqCst), 0);
 }
