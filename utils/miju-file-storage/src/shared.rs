@@ -4,6 +4,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    convert::Infallible,
     fmt::Debug,
     pin::Pin,
     sync::Arc,
@@ -14,12 +15,40 @@ use miju_core::{
     backend::{
         factory::BackendFactory,
         memory::{MemorySink, MemoryStorage, MemoryStorageError},
-        queue::Queue,
     },
-    task::{Task, builder::TaskBuilder},
+    task::{
+        Task,
+        builder::TaskBuilder,
+        metadata::{Metadata, MetadataStore},
+    },
 };
 
 use crate::{FileStorageError, JsonAdapter, JsonStorage};
+
+/// Names the task type whose handles receive a stored task.
+///
+/// It has its own metadata key because `queue` may already hold the queue the
+/// application chose. The receiving handle removes it.
+struct Route(&'static str);
+
+impl Route {
+    const KEY: &'static str = "miju_file_storage.route";
+}
+
+impl Metadata for Route {
+    type Error = Infallible;
+
+    fn extract(_: &MetadataStore) -> Result<Self, Self::Error> {
+        unreachable!("the receiving handle reads the key directly")
+    }
+
+    fn inject(&self, store: &mut MetadataStore) -> Result<(), Self::Error> {
+        store.replace(Self::KEY, self.0);
+        store.insert_if_absent("queue", self.0);
+        Ok(())
+    }
+}
+
 /// Sharable JSON based backend.
 ///
 /// The [`SharedJsonStore`] allows multiple task types to be stored
@@ -151,14 +180,14 @@ impl SharedJsonStore {
         // Create a channel for communication
         let sender = self.inner.clone();
 
-        let queue_config = std::any::type_name::<Args>();
+        let route = std::any::type_name::<Args>();
 
         // Create a wrapped sender that will insert into the in-memory store
         let wrapped_sender = {
             let sender = sender.clone();
 
             StorageSink(sender).with_flat_map(move |mut task: Task<Args>| {
-                task.inject_metadata(&Queue::from(queue_config)).unwrap();
+                let Ok(()) = task.inject_metadata(&Route(route));
                 let res = task.try_map_args(|s| {
                     serde_json::to_value(s).map_err(|e| MemoryStorageError::Other(e.into()))
                 });
@@ -169,24 +198,19 @@ impl SharedJsonStore {
 
         // Create a stream that filters by type T
         let filtered_stream = {
-            let queue_config = std::any::type_name::<Args>().to_owned();
             let mut sender = sender;
             futures_util::stream::poll_fn(move |cx| sender.poll_next_inner(cx, true))
                 .map(|s| s.unwrap())
-                .filter_map(move |(_, job)| {
-                    let queue_config = queue_config.clone();
-                    async move {
-                        let queue = job.ctx.get("queue").unwrap_or_default();
-                        if queue == queue_config {
-                            let args = Args::deserialize(&job.args).ok()?;
-                            let task = TaskBuilder::new(args)
-                                .with_metadata(job.ctx)
-                                .task_id(job.task_id)
-                                .build();
-                            Some(task)
-                        } else {
-                            None
-                        }
+                .filter_map(move |(_, mut job)| async move {
+                    if job.ctx.remove(Route::KEY).as_deref() == Some(route) {
+                        let args = Args::deserialize(&job.args).ok()?;
+                        let task = TaskBuilder::new(args)
+                            .with_metadata(job.ctx)
+                            .task_id(job.task_id)
+                            .build();
+                        Some(task)
+                    } else {
+                        None
                     }
                 })
         };

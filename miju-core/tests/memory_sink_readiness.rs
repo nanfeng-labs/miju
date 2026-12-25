@@ -13,7 +13,7 @@ use miju_core::{
 };
 use std::{
     io,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{Arc, Mutex},
     task::{Context, Poll, Wake, Waker},
     time::Duration,
@@ -273,7 +273,7 @@ fn idle_worker_stops_while_a_producer_holds_unused_readiness() {
     let worker = WorkerBuilder::new(&context)
         .backend(backend)
         .build(|_: u32| async {});
-    let mut run = Box::pin(worker.run());
+    let mut run = pin!(worker.run());
     assert!(run.as_mut().now_or_never().is_none());
     context.stop().unwrap();
     run.as_mut()
