@@ -26,11 +26,13 @@ use crate::{backend::*, task::Task, worker::context::WorkerContext};
 /// setup where producers keep clones taken before the worker is built, their
 /// pushes rely on the wrapped backend's own notification.
 ///
-/// The wake fires when the wrapped sink accepts the task in `start_send`. For a
-/// sink that makes tasks visible only later, such as on flush, the worker can
-/// poll before the task is visible and wait again without a further wake. A
-/// backend that must reliably wake waiting workers should notify them from its
-/// own source once a task becomes visible.
+/// The wake fires when the wrapped sink accepts the task in `start_send`, and
+/// again when the flush of that task ends, because some sinks, such as that of a
+/// [`Shared`](crate::backend::ext::shared::Shared) handle, make it visible only
+/// then. For a sink that makes tasks visible even later, the worker can poll
+/// before the task is visible and wait again without a further wake. A backend
+/// that must reliably wake waiting workers should notify them from its own
+/// source once a task becomes visible.
 ///
 /// # Examples
 ///
@@ -43,6 +45,8 @@ use crate::{backend::*, task::Task, worker::context::WorkerContext};
 pub struct WakeOnPush<B> {
     pub(super) backend: B,
     pub(super) waker: Option<Waker>,
+    /// Tasks were sent since the last flush.
+    unflushed: bool,
 }
 
 impl<B> WakeOnPush<B> {
@@ -54,7 +58,21 @@ impl<B> WakeOnPush<B> {
         Self {
             backend,
             waker: None,
+            unflushed: false,
         }
+    }
+
+    fn wake(&self) {
+        if let Some(waker) = &self.waker {
+            waker.wake_by_ref();
+        }
+    }
+
+    fn flushed<R>(&mut self, result: Poll<R>) -> Poll<R> {
+        if result.is_ready() && std::mem::take(&mut self.unflushed) {
+            self.wake();
+        }
+        result
     }
 }
 
@@ -102,20 +120,23 @@ where
     /// pushed successfully.
     fn start_send(self: Pin<&mut Self>, item: T) -> Result<(), Self::Error> {
         let this = self.get_mut();
-        this.backend.start_send_unpin(item).map(|_| {
-            if let Some(s) = this.waker.as_ref() {
-                s.wake_by_ref()
-            }
-        })
+        this.backend.start_send_unpin(item)?;
+        this.unflushed = true;
+        this.wake();
+        Ok(())
     }
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.get_mut().backend.poll_ready_unpin(cx)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.get_mut().backend.poll_flush_unpin(cx)
+        let this = self.get_mut();
+        let result = this.backend.poll_flush_unpin(cx);
+        this.flushed(result)
     }
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.get_mut().backend.poll_close_unpin(cx)
+        let this = self.get_mut();
+        let result = this.backend.poll_close_unpin(cx);
+        this.flushed(result)
     }
 }
 

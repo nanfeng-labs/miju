@@ -1,9 +1,10 @@
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 
+use crate::backend::turn::{Handle, Operation, Purpose, Turns};
 use crate::backend::*;
 use crate::task::Task;
 use crate::worker::context::WorkerContext;
@@ -11,75 +12,17 @@ use dashmap::DashMap;
 use futures_core::ready;
 use futures_sink::Sink;
 use futures_util::lock::{Mutex, MutexGuard};
-use futures_util::task::{ArcWake, WakerRef, waker_ref};
+use futures_util::task::waker_ref;
 use futures_util::{SinkExt, StreamExt};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum Operation {
-    BackendReady,
-    BackendNext,
-    BackendClose,
-    SinkReady,
-    SinkFlush,
-    SinkClose,
-}
-
-impl Operation {
-    const ALL: [Self; 6] = [
-        Self::BackendReady,
-        Self::BackendNext,
-        Self::BackendClose,
-        Self::SinkReady,
-        Self::SinkFlush,
-        Self::SinkClose,
-    ];
-}
-
-#[derive(Debug, Default)]
-struct WakeRelay {
-    wakers: DashMap<(usize, Operation), Waker>,
-    active: AtomicUsize,
-    // Changed only by read-modify-write operations. A notification that finds the
-    // relay active is then ordered before the last unlock's own check, which sees
-    // it; a plain store could still be on its way when that check runs.
-    notified: AtomicBool,
-}
-
-impl WakeRelay {
-    fn register(self: &Arc<Self>, key: (usize, Operation), cx: &Context<'_>) -> WakerRef<'_> {
-        drop(self.wakers.insert(key, cx.waker().clone()));
-        waker_ref(self)
-    }
-
-    fn notify(&self) {
-        if self.active.load(Ordering::Acquire) != 0 || !self.notified.swap(false, Ordering::AcqRel)
-        {
-            return;
-        }
-        let keys: Vec<_> = self.wakers.iter().map(|entry| *entry.key()).collect();
-        let wakers: Vec<_> = keys
-            .into_iter()
-            .filter_map(|key| self.wakers.remove(&key).map(|(_, waker)| waker))
-            .collect();
-        for waker in wakers {
-            waker.wake();
-        }
-    }
-}
-
-impl ArcWake for WakeRelay {
-    fn wake_by_ref(arc_self: &Arc<Self>) {
-        arc_self.notified.swap(true, Ordering::AcqRel);
-        arc_self.notify();
-    }
-}
+/// How many tasks a handle keeps while the sink holds another handle's tasks.
+const BATCH_LIMIT: usize = 1024;
 
 #[derive(Debug)]
 struct Inner<B> {
     backend: Mutex<B>,
     wakers: DashMap<(usize, Operation), Waker>,
-    relay: Arc<WakeRelay>,
-    next_key: std::sync::atomic::AtomicUsize,
+    turns: Turns,
     // One handle has seen the end of the input. Accessed under the backend lock.
     ended: AtomicBool,
 }
@@ -103,7 +46,7 @@ struct NotifyOnUnlock<'a, B>(&'a Inner<B>);
 
 impl<'a, B> NotifyOnUnlock<'a, B> {
     fn new(inner: &'a Inner<B>) -> Self {
-        inner.relay.active.fetch_add(1, Ordering::AcqRel);
+        inner.turns.relay.active.fetch_add(1, Ordering::AcqRel);
         Self(inner)
     }
 
@@ -112,26 +55,49 @@ impl<'a, B> NotifyOnUnlock<'a, B> {
     // handles poll again once the operation ends, restoring the relay.
     fn management(inner: &'a Inner<B>) -> Self {
         let notify = Self::new(inner);
-        inner.relay.notified.swap(true, Ordering::AcqRel);
+        inner.turns.relay.notified.swap(true, Ordering::AcqRel);
         notify
     }
 }
 
 impl<B> Drop for NotifyOnUnlock<'_, B> {
     fn drop(&mut self) {
-        self.0.relay.active.fetch_sub(1, Ordering::AcqRel);
+        self.0.turns.relay.active.fetch_sub(1, Ordering::AcqRel);
         self.0.wake_all();
-        self.0.relay.notify();
+        self.0.turns.relay.notify();
     }
 }
 
 /// Cloneable handles that share one backend behind an asynchronous mutex.
 ///
-/// Each handle owns its codec clone and pending-send buffer. Sink `poll_ready`,
-/// `poll_flush`, and `poll_close` drain that buffer before delegating to the
-/// underlying backend. `start_send` uses the buffer when another handle holds the
-/// backend or has taken the capacity reported by `poll_ready`, so a send that
-/// follows readiness is not rejected for lack of capacity.
+/// Each handle owns its codec clone and pending-send buffer. Sink `poll_flush`
+/// and `poll_close` drain that buffer before delegating to the underlying
+/// backend. `start_send` uses the buffer when another handle holds the backend,
+/// has unflushed tasks in it, or has taken the capacity reported by `poll_ready`,
+/// so a send that follows readiness is not rejected for lack of capacity.
+///
+/// # Results
+///
+/// Each handle gets the result of its own tasks. The backend reports one result
+/// for everything since its last flush, so it holds the unflushed tasks of one
+/// handle at a time, and handles write one after the other. A handle that needs
+/// the backend first completes the flush of the handle before it, which finds its
+/// result the next time it is used. An idle, cancelled, or dropped handle
+/// therefore delays nobody.
+///
+/// While the backend holds another handle's tasks, `poll_ready` reports readiness
+/// for up to 1,024 tasks, which stay in this handle until it flushes. With many
+/// producers, one flush for several tasks, as in [`SinkExt::send_all`], is faster
+/// than one flush for each.
+///
+/// Tasks that were only fed may not be visible to a worker yet, and are lost if
+/// the handle is dropped. One task that feeds two handles must flush the second
+/// before it waits for those tasks. If the backend completes a flush only once a
+/// worker takes tasks, as a full bounded channel does, the worker must not run in
+/// that same task.
+///
+/// # Polling
+///
 /// Because other handles still use that backend, `poll_close`
 /// flushes it instead of closing it, and may wait for backpressure like `poll_flush`.
 /// When the backend ends its input, every handle reports the end without polling
@@ -151,7 +117,7 @@ impl<B> Drop for NotifyOnUnlock<'_, B> {
 #[derive(Debug)]
 pub struct Shared<B: WireFormatBackend> {
     inner: Arc<Inner<B>>,
-    waker_key: usize,
+    handle: Handle,
     codec: B::Codec,
     sink: VecDeque<Task<B::Compact>>,
 }
@@ -163,12 +129,9 @@ where
 {
     fn clone(&self) -> Self {
         let inner = self.inner.clone();
-        let waker_key = inner
-            .next_key
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
+            handle: inner.turns.handle(),
             inner,
-            waker_key,
             codec: self.codec.clone(),
             sink: Default::default(),
         }
@@ -182,16 +145,16 @@ where
     /// Build a new Sharable backend
     pub fn new(backend: B) -> Self {
         let codec = backend.codec().clone();
+        let turns = Turns::default();
         Self {
+            handle: turns.handle(),
             inner: Inner {
                 backend: Mutex::new(backend),
-                next_key: AtomicUsize::new(1),
                 wakers: Default::default(),
-                relay: Default::default(),
+                turns,
                 ended: AtomicBool::new(false),
             }
             .into(),
-            waker_key: 0,
             codec,
             sink: VecDeque::new(),
         }
@@ -222,19 +185,34 @@ fn lock_blocking<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl<B: WireFormatBackend> Shared<B> {
-    fn poll_drain_buffer(
-        sink: &mut VecDeque<Task<B::Compact>>,
-        backend: &mut B,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), B::Error>>
+    fn poll_sink<Err>(&mut self, operation: Operation, cx: &Context<'_>) -> Poll<Result<(), Err>>
     where
-        B: Sink<Task<B::Compact>> + Unpin,
+        B: Backend<Error = Err> + Sink<Task<B::Compact>, Error = Err> + Unpin,
+        Err: std::error::Error + Send + Sync + 'static,
     {
-        while !sink.is_empty() {
-            ready!(backend.poll_ready_unpin(cx))?;
-            backend.start_send_unpin(sink.pop_front().unwrap())?;
-        }
-        Poll::Ready(Ok(()))
+        let turns = &self.inner.turns;
+        turns.collect(&mut self.handle)?;
+        let key = (self.handle.id(), operation);
+        let _notify;
+        let mut guard = ready!(Self::poll_lock(&self.inner, key, cx));
+        _notify = NotifyOnUnlock::new(&self.inner);
+        let sends = operation == Operation::SinkReady || !self.sink.is_empty();
+        let purpose = if sends { Purpose::Send } else { Purpose::Flush };
+        turns.poll(&mut self.handle, operation, cx, |handle, cx| {
+            if !ready!(turns.poll_turn(handle, purpose, &mut *guard, cx))? {
+                return Poll::Ready(Ok(()));
+            }
+            while !self.sink.is_empty() {
+                ready!(guard.poll_ready_unpin(cx))?;
+                let task = self.sink.pop_front().unwrap();
+                turns.send(handle, None, || guard.start_send_unpin(task))?;
+            }
+            if operation == Operation::SinkReady {
+                return guard.poll_ready_unpin(cx);
+            }
+            let result = ready!(guard.poll_flush_unpin(cx));
+            Poll::Ready(turns.finish(handle, result))
+        })
     }
 
     fn register_waker(inner: &Inner<B>, key: (usize, Operation), cx: &Context<'_>) {
@@ -274,11 +252,11 @@ where
         cx: &mut Context<'_>,
         worker: &WorkerContext,
     ) -> Poll<Result<(), Self::Error>> {
-        let key = (self.waker_key, Operation::BackendReady);
+        let key = (self.handle.id(), Operation::BackendReady);
         let _notify;
         let mut guard = ready!(Self::poll_lock(&self.inner, key, cx));
         _notify = NotifyOnUnlock::new(&self.inner);
-        let waker = self.inner.relay.register(key, cx);
+        let waker = self.inner.turns.relay.register(key, cx);
         guard.poll_ready(&mut Context::from_waker(&waker), worker)
     }
 
@@ -287,20 +265,20 @@ where
         cx: &mut Context<'_>,
         worker: &WorkerContext,
     ) -> Poll<Option<Result<Self::Task, Self::Error>>> {
-        let key = (self.waker_key, Operation::BackendNext);
+        let key = (self.handle.id(), Operation::BackendNext);
         let _notify;
         let mut guard = ready!(Self::poll_lock(&self.inner, key, cx));
         _notify = NotifyOnUnlock::new(&self.inner);
         if self.inner.ended.load(Ordering::Acquire) {
             return Poll::Ready(None);
         }
-        let waker = self.inner.relay.register(key, cx);
+        let waker = self.inner.turns.relay.register(key, cx);
         let next = guard.poll_next(&mut Context::from_waker(&waker), worker);
         if matches!(next, Poll::Ready(None)) {
             // An ended backend must not be polled again and wakes nobody, so
             // handles still waiting for a task learn about the end here.
             self.inner.ended.store(true, Ordering::Release);
-            self.inner.relay.notified.swap(true, Ordering::AcqRel);
+            self.inner.turns.relay.notified.swap(true, Ordering::AcqRel);
         }
         next
     }
@@ -310,11 +288,11 @@ where
         cx: &mut Context<'_>,
         worker: &WorkerContext,
     ) -> Poll<Result<(), Self::Error>> {
-        let key = (self.waker_key, Operation::BackendClose);
+        let key = (self.handle.id(), Operation::BackendClose);
         let _notify;
         let mut guard = ready!(Self::poll_lock(&self.inner, key, cx));
         _notify = NotifyOnUnlock::new(&self.inner);
-        let waker = self.inner.relay.register(key, cx);
+        let waker = self.inner.turns.relay.register(key, cx);
         guard.poll_close(&mut Context::from_waker(&waker), worker)
     }
 }
@@ -332,6 +310,7 @@ impl<B: WireFormatBackend> WireFormatBackend for Shared<B> {
 impl<B, Err> Sink<Task<B::Compact>> for Shared<B>
 where
     B: Backend<Error = Err> + Sink<Task<B::Compact>, Error = Err> + Unpin,
+    Err: std::error::Error + Send + Sync + 'static,
     B: WireFormatBackend,
     B::Codec: Unpin,
     B::Compact: Unpin,
@@ -339,15 +318,25 @@ where
     type Error = Err;
     fn start_send(self: Pin<&mut Self>, item: Task<B::Compact>) -> Result<(), Self::Error> {
         let this = self.get_mut();
+        let turns = &this.inner.turns;
+        turns.collect(&mut this.handle)?;
 
-        let _notify;
-        if let Some(mut guard) = this.inner.backend.try_lock() {
-            _notify = NotifyOnUnlock::new(&this.inner);
-            // Another handle may have used the capacity this handle was told about.
-            let waker = waker_ref(&this.inner.relay);
-            if let Poll::Ready(ready) = guard.poll_ready_unpin(&mut Context::from_waker(&waker)) {
-                ready?;
-                return guard.start_send_unpin(item);
+        // A task must not overtake those in the buffer.
+        if this.sink.is_empty() {
+            let _notify;
+            if let Some(mut guard) = this.inner.backend.try_lock() {
+                _notify = NotifyOnUnlock::new(&this.inner);
+                turns.collect(&mut this.handle)?;
+                if turns.may_send(&this.handle, false) {
+                    // Another handle may have used the capacity this handle was told about.
+                    let waker = waker_ref(&turns.relay);
+                    let mut cx = Context::from_waker(&waker);
+                    if let Poll::Ready(ready) = guard.poll_ready_unpin(&mut cx) {
+                        ready?;
+                        let send = || guard.start_send_unpin(item);
+                        return turns.send(&mut this.handle, None, send);
+                    }
+                }
             }
         }
         this.sink.push_back(item);
@@ -355,37 +344,20 @@ where
     }
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        let key = (this.waker_key, Operation::SinkReady);
-        let _notify;
-        let mut guard = ready!(Self::poll_lock(&this.inner, key, cx));
-        _notify = NotifyOnUnlock::new(&this.inner);
-        let waker = this.inner.relay.register(key, cx);
-        let mut cx = Context::from_waker(&waker);
-        ready!(Self::poll_drain_buffer(&mut this.sink, &mut guard, &mut cx))?;
-        guard.poll_ready_unpin(&mut cx)
+        this.inner.turns.collect(&mut this.handle)?;
+        // Taking turns now would make every handle flush after a task or two. Keep
+        // this handle's tasks together instead, and write them all in its turn.
+        if this.sink.len() < BATCH_LIMIT && this.inner.turns.is_taken(&this.handle) {
+            return Poll::Ready(Ok(()));
+        }
+        this.poll_sink(Operation::SinkReady, cx)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        let key = (this.waker_key, Operation::SinkFlush);
-        let _notify;
-        let mut guard = ready!(Self::poll_lock(&this.inner, key, cx));
-        _notify = NotifyOnUnlock::new(&this.inner);
-        let waker = this.inner.relay.register(key, cx);
-        let mut cx = Context::from_waker(&waker);
-        ready!(Self::poll_drain_buffer(&mut this.sink, &mut guard, &mut cx))?;
-        guard.poll_flush_unpin(&mut cx)
+        self.get_mut().poll_sink(Operation::SinkFlush, cx)
     }
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        let key = (this.waker_key, Operation::SinkClose);
-        let _notify;
-        let mut guard = ready!(Self::poll_lock(&this.inner, key, cx));
-        _notify = NotifyOnUnlock::new(&this.inner);
-        let waker = this.inner.relay.register(key, cx);
-        let mut cx = Context::from_waker(&waker);
-        ready!(Self::poll_drain_buffer(&mut this.sink, &mut guard, &mut cx))?;
         // Closing the shared backend would end it for every other handle.
-        guard.poll_flush_unpin(&mut cx)
+        self.get_mut().poll_sink(Operation::SinkClose, cx)
     }
 }
 
@@ -561,9 +533,9 @@ where
 
 impl<B: WireFormatBackend> Drop for Shared<B> {
     fn drop(&mut self) {
+        self.inner.turns.drop_handle(&self.handle);
         let wakers = Operation::ALL.map(|operation| {
-            let key = (self.waker_key, operation);
-            self.inner.relay.wakers.remove(&key);
+            let key = (self.handle.id(), operation);
             self.inner.wakers.remove(&key).map(|(_, waker)| waker)
         });
         for waker in wakers.into_iter().flatten() {
@@ -575,6 +547,7 @@ impl<B: WireFormatBackend> Drop for Shared<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::turn::{NotifyOnDrop, WakeRelay};
     use crate::backend::{
         codec::Codec,
         custom::{BackendBuilder, CustomBackend},
@@ -583,10 +556,12 @@ mod tests {
     };
     use futures_channel::{mpsc, oneshot};
     use futures_util::stream::{self, Empty};
-    use futures_util::task::noop_waker_ref;
+    use futures_util::task::{ArcWake, noop_waker_ref};
     use std::convert::Infallible;
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+    use std::time::Instant;
 
     #[derive(Clone)]
     struct IdentityCodec;
@@ -837,17 +812,21 @@ mod tests {
             .with_codec(IdentityCodec)
             .shared();
         let clone = shared.clone();
-        assert_ne!(shared.waker_key, clone.waker_key);
+        assert_ne!(shared.handle.id(), clone.handle.id());
         let cx = Context::from_waker(noop_waker_ref());
-        Shared::register_waker(&shared.inner, (shared.waker_key, Operation::SinkReady), &cx);
-        Shared::register_waker(&clone.inner, (clone.waker_key, Operation::SinkReady), &cx);
+        Shared::register_waker(
+            &shared.inner,
+            (shared.handle.id(), Operation::SinkReady),
+            &cx,
+        );
+        Shared::register_waker(&clone.inner, (clone.handle.id(), Operation::SinkReady), &cx);
         assert_eq!(shared.inner.wakers.len(), 2);
         drop(clone);
         assert!(
             shared
                 .inner
                 .wakers
-                .contains_key(&(shared.waker_key, Operation::SinkReady))
+                .contains_key(&(shared.handle.id(), Operation::SinkReady))
         );
     }
 
@@ -922,7 +901,7 @@ mod tests {
             .shared();
         let mut waiter = producer.clone();
         let inner = Arc::downgrade(&producer.inner);
-        let relay = Arc::downgrade(&producer.inner.relay);
+        let relay = Arc::downgrade(&producer.inner.turns.relay);
         let (count, waker) = counter();
         let weak = Arc::downgrade(&count);
         assert!(
@@ -994,14 +973,7 @@ mod tests {
     fn notification_racing_with_the_last_unlock_is_not_lost() {
         const RACES: usize = 512;
         const ROUNDS: usize = 2_000;
-        let relays: Vec<_> = (0..RACES)
-            .map(|_| {
-                Arc::new(WakeRelay {
-                    wakers: DashMap::with_shard_amount(2),
-                    ..WakeRelay::default()
-                })
-            })
-            .collect();
+        let relays: Vec<_> = (0..RACES).map(|_| Arc::<WakeRelay>::default()).collect();
         let mut lost = 0;
         let arrived = AtomicUsize::new(0);
         let meet = |meeting: usize| {
@@ -1044,6 +1016,84 @@ mod tests {
                     .filter(|relay| relay.notified.swap(false, Ordering::AcqRel))
                     .count();
             }
+        });
+        assert_eq!(lost, 0);
+    }
+
+    // As above for a handle that polls the sink: a notification that began before the
+    // poll can also consume the wake-up that arrives during it.
+    #[test]
+    fn wake_up_during_a_sink_poll_is_not_lost() {
+        const RACES: usize = 200_000;
+        #[derive(Default)]
+        struct Woken(AtomicBool);
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let turns = Turns::default();
+        let mut handle = turns.handle();
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        // The race that has started, and how many of them the other side has finished.
+        let (started, finished) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let stop = AtomicBool::new(false);
+        // Few races fit into this time if there are fewer cores than threads.
+        let end = Instant::now() + Duration::from_secs(2);
+        let wait = |counter: &AtomicUsize, count: usize| {
+            let mut spins = 0;
+            while counter.load(Ordering::Acquire) < count && !stop.load(Ordering::Acquire) {
+                spins += 1;
+                if spins % 10_000 == 0 {
+                    std::thread::yield_now();
+                }
+                std::hint::spin_loop();
+            }
+        };
+        let mut lost = 0;
+        std::thread::scope(|scope| {
+            // Slows the relay's own accesses down, which widens the gaps between them.
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        turns.relay.active.fetch_add(0, Ordering::Relaxed);
+                    }
+                });
+            }
+            scope.spawn(|| {
+                for race in 1..=RACES {
+                    wait(&started, race);
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    (0..race % 17).for_each(|_| std::hint::spin_loop());
+                    ArcWake::wake_by_ref(&turns.relay);
+                    finished.store(race, Ordering::Release);
+                }
+            });
+            for race in 1..=RACES {
+                if Instant::now() > end {
+                    break;
+                }
+                woken.0.store(false, Ordering::Release);
+                started.store(race, Ordering::Release);
+                (0..race % 13).for_each(|_| std::hint::spin_loop());
+                {
+                    let _notify = NotifyOnDrop::new(&turns.relay);
+                    let cx = Context::from_waker(&waker);
+                    let poll = turns.poll(&mut handle, Operation::SinkFlush, &cx, |_, cx| {
+                        cx.waker().wake_by_ref();
+                        (0..50).for_each(|_| std::hint::spin_loop());
+                        Poll::<()>::Pending
+                    });
+                    lost += usize::from(poll.is_ready());
+                }
+                wait(&finished, race);
+                // Both sides are done, so nothing else wakes this handle.
+                lost += usize::from(!woken.0.load(Ordering::Acquire));
+            }
+            stop.store(true, Ordering::Release);
         });
         assert_eq!(lost, 0);
     }
