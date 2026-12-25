@@ -31,6 +31,7 @@ impl WorkerHandle {
     pub(super) fn start(&mut self) -> Result<(), WorkerError> {
         self.inner.start()?;
         self.owns_execution = true;
+        self.inner.publish_listener();
         Ok(())
     }
 }

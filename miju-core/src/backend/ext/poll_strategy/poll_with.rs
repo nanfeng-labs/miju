@@ -63,7 +63,10 @@ where
     ) -> Poll<Option<Result<Self::Task, Self::Error>>> {
         let snapshot = self.poll_metrics.snapshot();
 
-        let _ = self.strategy.poll_drive(cx, &snapshot);
+        if self.strategy.poll_drive(cx, &snapshot) == Poll::Ready(Some(())) {
+            // The backend may be busy with a fetch that started before this event.
+            worker.request_poll();
+        }
 
         match self.backend.poll_next(cx, worker) {
             Poll::Ready(task) => {
@@ -115,7 +118,7 @@ mod tests {
     };
 
     use futures_channel::mpsc::unbounded;
-    use futures_util::{SinkExt, stream};
+    use futures_util::{SinkExt, StreamExt, stream};
 
     use crate::{
         backend::{
@@ -188,6 +191,24 @@ mod tests {
         let interval = Duration::from_millis(10);
         let strategy = FutureStrategy::new(move |_| sleep(interval));
         assert_idle_backend_keeps_waking(Strategy::new().apply(strategy));
+    }
+
+    #[test]
+    fn interval_keeps_waking_after_a_combined_stream_ends() {
+        let strategy = Strategy::new()
+            .stream(stream::empty::<()>())
+            .interval(Duration::from_millis(10));
+        assert_idle_backend_keeps_waking(strategy);
+    }
+
+    #[test]
+    fn interval_starts_when_a_combined_stream_is_ready_first() {
+        // One notification is queued before the first poll and none follows it.
+        let notifications = stream::iter([()]).chain(stream::pending());
+        let strategy = Strategy::new()
+            .stream(notifications)
+            .interval(Duration::from_millis(10));
+        assert_idle_backend_keeps_waking(strategy);
     }
 
     #[test]
