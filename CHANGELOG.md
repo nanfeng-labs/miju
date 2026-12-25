@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): pause workers that use a circuit breaker ([#188](https://github.com/nanfeng-labs/miju/pull/188))
 - fix(core): open the circuit only after consecutive failures ([#187](https://github.com/nanfeng-labs/miju/pull/187))
 - fix(core): use the maximum delay when a backoff overflows ([#186](https://github.com/nanfeng-labs/miju/pull/186))
 - test: pin test futures on the stack for Clippy 1.101 ([#185](https://github.com/nanfeng-labs/miju/pull/185))

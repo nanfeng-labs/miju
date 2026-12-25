@@ -69,9 +69,11 @@ struct SharedState {
 }
 
 #[derive(Debug)]
-/// Retains readiness until dispatch and admits the call it was ready for, even if
-/// a peer has opened the shared circuit since; the call still updates the shared
-/// recovery state. A call made without readiness is rejected while the circuit is open.
+/// Retains the circuit's admission until dispatch and admits the call it was ready
+/// for, even if a peer has opened the shared circuit since; the call still updates
+/// the shared recovery state. The inner service can still withdraw its readiness,
+/// for example when the worker is paused, which gives up the admission. A call made
+/// without readiness is rejected while the circuit is open.
 pub struct CircuitBreakerService<S> {
     inner: S,
     config: CircuitBreakerConfig,
@@ -292,11 +294,8 @@ where
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if self.inner_ready {
-            return Poll::Ready(Ok(()));
-        }
-        // Check if circuit allows requests
-        if !self.can_make_request(cx) {
+        // Check if circuit allows requests, unless it already admitted the next one
+        if !self.inner_ready && !self.can_make_request(cx) {
             return Poll::Pending;
         }
 
