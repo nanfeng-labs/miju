@@ -4,12 +4,13 @@
 
 use std::{
     error::Error,
-    future::Ready,
+    future::{Future, Ready},
     io,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use futures_util::FutureExt;
 use miju::{
     layers::catch_panic::{CatchPanicLayer, PanicError},
     prelude::*,
@@ -197,4 +198,65 @@ async fn worker_reports_panic_and_processes_another_task() {
     assert_eq!(results.len(), 2);
     assert!(results.contains(&"panicked"));
     assert!(results.contains(&"completed"));
+}
+
+/// A panic payload whose destructor panics with another one of these.
+struct PanicsOnDrop;
+
+impl Drop for PanicsOnDrop {
+    fn drop(&mut self) {
+        std::panic::panic_any(Self);
+    }
+}
+
+/// Fails the test if `future` lets a panic out. The payload is leaked, because
+/// dropping it would panic inside the test harness.
+async fn contained<F: Future>(future: F) -> F::Output {
+    let caught = std::panic::AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(5), future))
+        .catch_unwind()
+        .await;
+    match caught {
+        Ok(finished) => finished.expect("the worker must finish"),
+        Err(payload) => {
+            let _leaked = std::mem::ManuallyDrop::new(payload);
+            panic!("the payload's destructor panic escaped");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_payload_that_panics_on_drop_is_contained() {
+    let polled = service_fn(|_: Task<()>| async {
+        std::panic::panic_any(PanicsOnDrop);
+        #[allow(unreachable_code)]
+        Ok::<(), io::Error>(())
+    });
+    let service = CatchPanicLayer::new().layer(polled);
+    let error = contained(service.oneshot(Task::new(()))).await.unwrap_err();
+    assert_aborted_panic(&error, "Unknown panic");
+
+    let called = service_fn(|_: Task<()>| -> Ready<Result<(), io::Error>> {
+        std::panic::panic_any(PanicsOnDrop)
+    });
+    let service = CatchPanicLayer::new().layer(called);
+    let error = contained(service.oneshot(Task::new(()))).await.unwrap_err();
+    assert_aborted_panic(&error, "Unknown panic");
+}
+
+#[tokio::test]
+async fn a_worker_keeps_running_after_a_payload_that_panics_on_drop() {
+    let mut storage = MemoryStorage::new();
+    storage.push(1_u32).await.unwrap();
+    storage.push(2).await.unwrap();
+    async fn task(value: u32, worker: WorkerContext) {
+        if value == 1 {
+            std::panic::panic_any(PanicsOnDrop);
+        }
+        worker.stop().unwrap();
+    }
+    let worker = WorkerBuilder::new("payload-drop")
+        .backend(storage)
+        .catch_panic()
+        .build(task);
+    contained(worker.run()).await.unwrap();
 }

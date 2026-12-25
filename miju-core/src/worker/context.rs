@@ -45,7 +45,7 @@
 use std::{
     fmt::{self},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, RwLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Waker},
@@ -87,9 +87,16 @@ pub struct WorkerContext {
     state: Arc<WorkerState>,
     pub(crate) shutdown: Option<Shutdown>,
     event_handler: EventListener,
+    /// The running worker's listener, for clones taken before it was added.
+    /// The worker's own clones keep it alive, so a listener that captures a
+    /// context does not keep itself alive.
+    running_listener: Arc<RwLock<Weak<RawEventListener>>>,
     pub(super) is_ready: Arc<AtomicBool>,
     // Persisted's event receiver must run while already-dispatched sends drain.
     pub(crate) backend_maintenance: Arc<AtomicBool>,
+    // How often this worker was asked to look for tasks. Clones share the counter, so
+    // it also tells the workers of a shared backend apart.
+    pub(crate) poll_requests: Arc<AtomicUsize>,
     service: Arc<String>,
     #[cfg(feature = "task-context")]
     tasks: Arc<dashmap::DashMap<TaskId, TaskContext>>,
@@ -134,8 +141,10 @@ impl WorkerContext {
             event_handler: Arc::new(Box::new(|_, _| {
                 // noop
             })),
+            running_listener: Arc::new(RwLock::new(Weak::new())),
             is_ready: Default::default(),
             backend_maintenance: Default::default(),
+            poll_requests: Default::default(),
             tasks: Default::default(),
             #[cfg(not(feature = "task-context"))]
             killed: Default::default(),
@@ -156,12 +165,12 @@ impl WorkerContext {
 
     /// Start running the worker
     pub fn start(&mut self) -> Result<(), WorkerError> {
-        let current_state = self.state.load(Ordering::SeqCst);
-        if current_state != InnerWorkerState::Pending {
+        if !self
+            .state
+            .transition(InnerWorkerState::Pending, InnerWorkerState::Running)
+        {
             return Err(WorkerError::StateError(WorkerStateError::AlreadyStarted));
         }
-        self.state
-            .store(InnerWorkerState::Running, Ordering::SeqCst);
         self.is_ready.store(false, Ordering::SeqCst);
         info!("Worker {} started", self.name());
         self.wake();
@@ -188,10 +197,12 @@ impl WorkerContext {
 
     /// Pauses a worker, preventing any new jobs from being polled
     pub fn pause(&self) -> Result<(), WorkerError> {
-        if !self.is_running() {
+        if !self
+            .state
+            .transition(InnerWorkerState::Running, InnerWorkerState::Paused)
+        {
             return Err(WorkerError::StateError(WorkerStateError::NotRunning));
         }
-        self.state.store(InnerWorkerState::Paused, Ordering::SeqCst);
         info!("Worker {} paused", self.name());
         Ok(())
     }
@@ -204,8 +215,13 @@ impl WorkerContext {
         if self.is_shutting_down() {
             return Err(WorkerError::StateError(WorkerStateError::ShuttingDown));
         }
-        self.state
-            .store(InnerWorkerState::Running, Ordering::SeqCst);
+        // A stop that lands after the checks has already left Paused.
+        if !self
+            .state
+            .transition(InnerWorkerState::Paused, InnerWorkerState::Running)
+        {
+            return Err(WorkerError::StateError(WorkerStateError::NotPaused));
+        }
         self.wake();
         info!("Worker {} resumed", self.name());
         Ok(())
@@ -395,7 +411,8 @@ impl WorkerContext {
     }
 
     fn emit_ref(&self, event: &Event) {
-        let handler = self.event_handler.as_ref();
+        let running = self.running_listener.read().unwrap().upgrade();
+        let handler = running.as_ref().unwrap_or(&self.event_handler);
         handler(self, event);
     }
 
@@ -417,6 +434,12 @@ impl WorkerContext {
         self.event_handler = Arc::new(new);
     }
 
+    /// Delivers events emitted through any clone of this context to this clone's
+    /// listener, replacing the listener of an earlier run.
+    pub(super) fn publish_listener(&self) {
+        *self.running_listener.write().unwrap() = Arc::downgrade(&self.event_handler);
+    }
+
     /// Register the current waker for the worker
     ///
     /// This is used to wake the worker when tasks complete or shutdown is triggered.
@@ -432,6 +455,11 @@ impl WorkerContext {
                 *guard = Some(cx.waker().clone());
             }
         }
+    }
+
+    /// Asks for a fetch that starts after this call, even if one is running already.
+    pub(crate) fn request_poll(&self) {
+        self.poll_requests.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn wake(&self) {

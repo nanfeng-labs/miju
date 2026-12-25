@@ -94,3 +94,55 @@ async fn tasks_finished_by_a_worker_are_not_run_again_after_reopening() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn a_stored_null_result_still_counts_as_a_result_after_reopening() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tasks.json");
+    let mut store = JsonStorage::<u32>::new(&path).unwrap();
+    for id in ["null", "pending", "replaced"] {
+        store
+            .push_task(TaskBuilder::new(1).task_id(TaskId::from_string(id)).build())
+            .await
+            .unwrap();
+    }
+    store.set_result(0, json!(null)).unwrap();
+    store.set_result(2, json!(null)).unwrap();
+    store.set_result(2, json!({"Ok": 2})).unwrap();
+    drop(store);
+
+    // A second reopening reads what the first one rewrote.
+    let mut reopened = JsonStorage::<u32>::new(&path).unwrap();
+    reopened
+        .push_task(
+            TaskBuilder::new(1)
+                .task_id(TaskId::from_string("later"))
+                .build(),
+        )
+        .await
+        .unwrap();
+    reopened.set_result(3, json!({"Ok": 3})).unwrap();
+    drop(reopened);
+
+    let mut reopened = JsonStorage::<u32>::new(&path).unwrap();
+    assert_eq!(
+        delivered(&mut reopened),
+        vec![TaskId::from_string("pending")]
+    );
+}
+
+#[test]
+fn a_null_result_field_from_an_earlier_version_still_means_pending() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tasks.json");
+    std::fs::write(
+        &path,
+        concat!(
+            r#"{"task_id":"old","args":1,"ctx":{},"result":null,"idempotency_key":null}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let mut store = JsonStorage::<u32>::new(&path).unwrap();
+    assert_eq!(delivered(&mut store), vec![TaskId::from_string("old")]);
+}

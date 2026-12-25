@@ -220,6 +220,69 @@ mod tests {
     }
 
     #[test]
+    fn task_that_moves_to_another_thread_reports_to_the_hub_it_started_on() {
+        let transport = sentry::test::TestTransport::new();
+        let options = sentry::ClientOptions::new()
+            .dsn("https://public@example.invalid/1")
+            .transport(transport.clone())
+            .traces_sample_rate(1.0);
+        // Without a bound hub, each runtime thread polls the task on its own one.
+        let [first, second] = ["first", "second"].map(|thread| {
+            let client = Arc::new(options.clone().into());
+            let hub = Arc::new(sentry::Hub::new(Some(client), Arc::default()));
+            let outer: sentry::TransactionOrSpan = sentry::Hub::run(hub.clone(), || {
+                let context = sentry::TransactionContext::new(thread, "outer");
+                sentry::start_transaction(context).into()
+            });
+            hub.configure_scope(|scope| {
+                scope.set_span(Some(outer.clone()));
+                scope.set_tag("thread", thread);
+            });
+            (hub, outer.get_trace_context().span_id)
+        });
+        let task_id = TaskId::from(7u64);
+        let mut service = SentryLayer::new().layer(task_fn(|_: ()| async {
+            tokio::task::yield_now().await;
+            Err::<(), BoxDynError>(io::Error::other("task failed").into())
+        }));
+        let task = TaskBuilder::new(()).task_id(task_id.clone()).build();
+        let mut future = Box::pin(service.call(task));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut poll_on = |hub: &Arc<sentry::Hub>| {
+            sentry::Hub::run(hub.clone(), || future.as_mut().poll(&mut cx))
+        };
+        assert!(poll_on(&first.0).is_pending());
+        assert!(poll_on(&second.0).is_ready());
+
+        for (hub, outer) in [&first, &second] {
+            let span = hub.configure_scope(|scope| scope.get_span()).unwrap();
+            assert_eq!(span.get_trace_context().span_id, *outer);
+        }
+        let mut reports = 0;
+        for item in transport
+            .fetch_and_clear_envelopes()
+            .into_iter()
+            .flat_map(sentry::Envelope::into_items)
+        {
+            let (contexts, tags) = match item {
+                EnvelopeItem::Event(event) => {
+                    assert_eq!(event.event_id, task_id.to_uuid());
+                    (event.contexts, event.tags)
+                }
+                EnvelopeItem::Transaction(transaction) => (transaction.contexts, transaction.tags),
+                _ => continue,
+            };
+            let Some(SentryContext::Other(details)) = contexts.get("task") else {
+                panic!("missing task context");
+            };
+            assert_eq!(details["task_id"], task_id.to_uuid().to_string());
+            assert_eq!(tags["thread"], "first");
+            reports += 1;
+        }
+        assert_eq!(reports, 2, "one error and one transaction");
+    }
+
+    #[test]
     fn emitted_attempt_count_preserves_the_full_task_count() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()

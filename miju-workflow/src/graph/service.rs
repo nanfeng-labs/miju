@@ -8,23 +8,24 @@
 //! Multiple entries require a codec-encoded list of compact inputs in ascending
 //! entry-node index order.
 //!
-//! Fan-in is handled by the predecessor with the greatest node index. It waits
-//! for stored [`GraphNodeResponse`] results and presents their values in incoming
-//! edge insertion order. Other predecessors return a waiting response. Waiting
-//! has no timeout or automatic requeue, and result-storage behavior is part of
-//! the backend contract.
+//! Each predecessor of a join enqueues one check of the join's dependencies. The
+//! check that finds a stored [`GraphNodeResponse`] for all of them enqueues the
+//! join itself, which receives their values in incoming edge insertion order.
+//! Result storage and idempotency keys are part of the backend contract.
 
 use futures_util::future::BoxFuture;
 use futures_util::future::try_join_all;
-use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt};
 use miju_core::backend::Backend;
 use miju_core::backend::BackendConfig;
+use miju_core::backend::TaskResult;
 use miju_core::backend::WireFormatBackend;
 use miju_core::backend::codec::Codec;
 use miju_core::task::builder::TaskBuilder;
 use miju_core::task::metadata::Meta;
 use miju_core::task::status::Status;
 use miju_core::task::task_id::GenerateId;
+use miju_core::timer::sleep;
 use miju_core::worker::service::IntoWorkerService;
 use miju_core::worker::service::WorkerService;
 use miju_core::{
@@ -36,11 +37,12 @@ use petgraph::Direction;
 use petgraph::graph::DiGraph;
 use petgraph::graph::NodeIndex;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Display};
 use std::str::FromStr;
 use std::task::Poll;
+use std::time::Duration;
 use tower::{Service, ServiceExt};
 
 use crate::GraphFlow;
@@ -68,16 +70,21 @@ use crate::graph::response::GraphNodeResponse;
 /// clone semantics. Each call waits for its selected node service to become
 /// ready before dispatching on that same instance.
 ///
-/// A join runs in the task enqueued by its predecessor with the longest path from
-/// an entry node, with ties going to the highest node index; other predecessors'
-/// tasks return a waiting response. Fan-out records fresh IDs for newly enqueued
-/// nodes and, when available, the fanning-out node's own task ID, and retains
-/// other mappings. The designated predecessor therefore knows the task IDs of the
-/// fan-out nodes it descends from and of the tasks they enqueued. Each continuation
-/// into a join records the current predecessor's task ID when available.
-/// Independently extended branches do not merge mappings: if the designated
-/// predecessor lacks a dependency's task ID, the join returns
-/// [`GraphServiceError::MissingIncomingTaskId`].
+/// Starting an execution, at an entry node or at a node without a previous node,
+/// assigns task IDs to the joins it can complete and to their direct predecessors,
+/// so that independent branches agree on them. Their tasks carry an idempotency key
+/// derived from that ID: the backend must drop a task whose key it already accepted,
+/// or a join may run more than once. Other nodes get an ID when they are enqueued.
+/// Running the entry node again starts a separate execution with new IDs.
+///
+/// Every predecessor of a join enqueues a check of the join's dependencies. A check
+/// waits up to ten seconds for its own predecessor's result, which is stored only
+/// after that predecessor returns, and then looks up the others. The check that
+/// finds them all done enqueues the join under its assigned ID, so a join never
+/// occupies a worker while a dependency is still queued. This requires
+/// [`WaitForCompletion::check_status`] to see every result stored before the
+/// lookup started. If a dependency failed, the check returns
+/// [`GraphServiceError::DependencyTaskFailed`] and the join does not run.
 /// Progress positions are counters, not a reliable topological cursor, and
 /// completed-node sets are not advanced.
 /// If the next position cannot be represented, the completed node returns a
@@ -195,44 +202,183 @@ where
     }
 }
 
-/// Choose the predecessor whose task runs a join: the one with the longest path
-/// from an entry node, breaking ties by the highest index.
+/// How long a join's tasks look for results that should already be stored.
+const RESULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn is_join<N>(graph: &DiGraph<N, ()>, node: NodeIndex) -> bool {
+    graph
+        .neighbors_directed(node, Direction::Incoming)
+        .nth(1)
+        .is_some()
+}
+
+/// Whether branches must agree on the node's task ID before it is enqueued.
+fn has_assigned_id<N>(graph: &DiGraph<N, ()>, node: NodeIndex) -> bool {
+    is_join(graph, node) || graph.neighbors(node).any(|next| is_join(graph, next))
+}
+
+/// Assign the IDs that branches of an execution starting at `starts` must agree on.
 ///
-/// That predecessor descends from the fan-outs that recorded the other
-/// predecessors' task IDs, and with first-in, first-out delivery its task arrives
-/// last. Choosing by index alone could pick a shorter branch that never learns the
-/// task ID of a predecessor further down another branch.
-fn find_designated_fan_in_handler<N>(
+/// A join that also depends on a node outside this execution gets none, so its
+/// checks return an error instead of waiting for a task that is never enqueued.
+fn assign_ids<N, Id: GenerateId>(
     graph: &DiGraph<N, ()>,
-    incoming_nodes: &[NodeIndex],
-) -> Result<NodeIndex, GraphFlowError> {
-    fn depth<N>(
-        graph: &DiGraph<N, ()>,
-        node: NodeIndex,
-        memo: &mut HashMap<NodeIndex, usize>,
-    ) -> usize {
-        if let Some(&depth) = memo.get(&node) {
-            return depth;
+    context: &mut GraphFlowContext,
+    starts: &[NodeIndex],
+) {
+    let mut reachable = HashSet::new();
+    let mut stack = starts.to_vec();
+    while let Some(node) = stack.pop() {
+        if reachable.insert(node) {
+            stack.extend(graph.neighbors(node));
         }
-        let parents: Vec<_> = graph
-            .neighbors_directed(node, Direction::Incoming)
-            .collect();
-        let depth = parents
-            .into_iter()
-            .map(|parent| depth(graph, parent, memo) + 1)
-            .max()
-            .unwrap_or(0);
-        memo.insert(node, depth);
-        depth
     }
-    let mut memo = HashMap::new();
-    incoming_nodes
+    let mut assigned = HashMap::new();
+    for join in graph.node_indices().filter(|&node| is_join(graph, node)) {
+        let dependencies = graph.neighbors_directed(join, Direction::Incoming);
+        if dependencies.clone().all(|node| reachable.contains(&node)) {
+            for node in dependencies.chain([join]) {
+                assigned.entry(node).or_insert_with(Id::generate);
+            }
+        }
+    }
+    context.node_task_ids.extend(assigned);
+}
+
+/// Start an execution at `context.current_node`, whose task already has its ID.
+fn start_execution<N, Id: GenerateId>(graph: &DiGraph<N, ()>, context: &mut GraphFlowContext) {
+    let node = context.current_node;
+    assign_ids::<_, Id>(graph, context, &[node]);
+    // The node records the ID it really has when it enqueues its successors.
+    context.node_task_ids.remove(&node);
+}
+
+fn successor_id<N, Id: GenerateId>(
+    graph: &DiGraph<N, ()>,
+    context: &GraphFlowContext,
+    node: NodeIndex,
+) -> TaskId {
+    context
+        .node_task_ids
+        .get(&node)
+        .filter(|_| has_assigned_id(graph, node))
+        .cloned()
+        .unwrap_or_else(Id::generate)
+}
+
+/// The only task that runs a node with an assigned ID, however often it is sent.
+fn assigned_task<Compact>(input: Compact, context: &GraphFlowContext, id: TaskId) -> Task<Compact> {
+    TaskBuilder::new(input)
+        .idempotency_key(format!("miju_workflow.graph:{id}"))
+        .task_id(id)
+        .metadata(context)
+        .build()
+}
+
+/// A task for `context.current_node`; for a join, a check of its dependencies.
+fn successor_task<N, Compact, Id: GenerateId>(
+    graph: &DiGraph<N, ()>,
+    input: Compact,
+    context: &GraphFlowContext,
+    id: TaskId,
+) -> Task<Compact> {
+    let join = is_join(graph, context.current_node);
+    if !join && has_assigned_id(graph, context.current_node) {
+        return assigned_task(input, context, id);
+    }
+    TaskBuilder::new(input)
+        .task_id(if join { Id::generate() } else { id })
+        .metadata(context)
+        .build()
+}
+
+/// Look up `ids` until `complete` accepts the results, or return the last outcome
+/// after [`RESULT_TIMEOUT`]. A lookup may fail while the store is contended.
+async fn lookup<B>(
+    backend: &mut B,
+    ids: &[TaskId],
+    complete: impl Fn(&[TaskResult<GraphNodeResponse>]) -> bool,
+) -> Result<Vec<TaskResult<GraphNodeResponse>>, GraphFlowError>
+where
+    B: WaitForCompletion<GraphNodeResponse>,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let mut waited = Duration::ZERO;
+    let mut pause = Duration::from_millis(1);
+    loop {
+        let timed_out = waited >= RESULT_TIMEOUT;
+        match backend.check_status(ids.to_vec()).await {
+            Ok(results) if timed_out || complete(&results) => return Ok(results),
+            Err(error) if timed_out => return Err(GraphFlowError::Backend(error.into())),
+            _ => {}
+        }
+        sleep(pause).await;
+        waited += pause;
+        pause = (pause * 2).min(Duration::from_millis(100));
+    }
+}
+
+fn is_done(results: &[TaskResult<GraphNodeResponse>], id: &TaskId) -> bool {
+    results
         .iter()
-        .copied()
-        .max_by_key(|&node| (depth(graph, node, &mut memo), node.index()))
-        .ok_or(GraphFlowError::Service(
-            GraphServiceError::MissingFaninHandler,
-        ))
+        .any(|result| result.task_id == *id && matches!(result.status, Status::Done))
+}
+
+fn check_not_failed(results: &[TaskResult<GraphNodeResponse>]) -> Result<(), GraphFlowError> {
+    if results
+        .iter()
+        .any(|result| matches!(result.status, Status::Failed | Status::Killed))
+    {
+        return Err(GraphFlowError::Service(
+            GraphServiceError::DependencyTaskFailed("An adjacent node failed. Terminating".into()),
+        ));
+    }
+    Ok(())
+}
+
+/// Look up a join's dependencies after one of them, `context.prev_node`, returned.
+/// Yields those not seen done; if there are none, the join can run.
+async fn unfinished_dependencies<B, N>(
+    backend: &mut B,
+    graph: &DiGraph<N, ()>,
+    context: &GraphFlowContext,
+) -> Result<HashMap<NodeIndex, TaskId>, GraphFlowError>
+where
+    B: WaitForCompletion<GraphNodeResponse>,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let prev_node = context
+        .prev_node
+        .ok_or(GraphServiceError::MissingPreviousNode)?;
+    let mut pending = graph
+        .neighbors_directed(context.current_node, Direction::Incoming)
+        .map(|node| Some((node, context.node_task_ids.get(&node)?.clone())))
+        .collect::<Option<HashMap<_, _>>>()
+        .ok_or(GraphServiceError::MissingIncomingTaskId)?;
+    let own = pending
+        .remove(&prev_node)
+        .ok_or(GraphServiceError::MissingIncomingTaskId)?;
+    // Wait for this predecessor's result before looking up the others: whichever
+    // result is stored last, its check then sees them all. A stored failure may
+    // belong to an earlier attempt of the predecessor that enqueued this check.
+    let results = lookup(backend, std::slice::from_ref(&own), |results| {
+        is_done(results, &own)
+    })
+    .await?;
+    check_not_failed(&results)?;
+    if !is_done(&results, &own) {
+        return Err(GraphServiceError::MissingTaskIdResult(format!("{own:?}")).into());
+    }
+    let ids = pending.values().cloned().collect::<Vec<_>>();
+    let results = lookup(backend, &ids, |_| true).await?;
+    check_not_failed(&results)?;
+    let done = results
+        .iter()
+        .filter(|result| matches!(result.status, Status::Done))
+        .map(|result| &result.task_id)
+        .collect::<HashSet<_>>();
+    pending.retain(|_, id| !done.contains(id));
+    Ok(pending)
 }
 
 impl<B, Err, CdcErr, Id, Compact> Service<Task<Compact>> for RootGraphService<B>
@@ -303,12 +449,20 @@ where
                 }
                 context => context,
             };
-            let ((compact, response), context) = if let Ok(Meta(context)) = ctx {
+            let ((compact, response), context) = if let Ok(Meta(mut context)) = ctx {
                 #[cfg(feature = "tracing")]
                 tracing::debug!(
                     node = ?context.current_node,
                     "Extracted GraphFlowContext for task"
                 );
+                // No predecessor enqueued this task: it starts an execution, unless
+                // an entry fan-out already assigned the IDs. IDs supplied to the
+                // only entry node belong to an earlier execution.
+                if context.prev_node.is_none()
+                    && (context.node_task_ids.is_empty() || start_nodes == [context.current_node])
+                {
+                    start_execution::<_, Id>(&graph, &mut context);
+                }
                 let incoming_nodes = graph
                     .neighbors_directed(context.current_node, Direction::Incoming)
                     .collect::<Vec<_>>();
@@ -365,53 +519,40 @@ where
                             node = ?context.current_node,
                             "Multiple incoming nodes, fan-in scenario"
                         );
-                        let dependency_task_ids = context.get_dependency_task_ids(&incoming_nodes);
-
-                        let prev_node = context.prev_node.ok_or(GraphFlowError::Service(
-                            GraphServiceError::MissingPreviousNode,
-                        ))?;
-
-                        let fan_in_node = find_designated_fan_in_handler(&graph, &incoming_nodes)?;
-                        #[cfg(feature = "tracing")]
-                        tracing::debug!(
-                            prev_node = ?prev_node,
-                            node = ?context.current_node,
-                            deps = ?dependency_task_ids.len(),
-                            fan_in = ?fan_in_node,
-                            "Fanning in from multiple dependencies",
-                        );
-                        if fan_in_node != prev_node {
+                        let assigned = context.node_task_ids.get(&context.current_node);
+                        if assigned.is_none() || assigned != current_task_id.as_ref() {
+                            let pending =
+                                unfinished_dependencies(&mut backend, &graph, &context).await?;
+                            #[cfg(feature = "tracing")]
+                            tracing::debug!(
+                                prev_node = ?context.prev_node,
+                                node = ?context.current_node,
+                                pending = ?pending.len(),
+                                "Checked the dependencies of a join",
+                            );
+                            if pending.is_empty() {
+                                let id = assigned
+                                    .ok_or(GraphServiceError::MissingIncomingTaskId)?
+                                    .clone();
+                                backend
+                                    .send(assigned_task(req.args, &context, id))
+                                    .await
+                                    .map_err(|e| GraphFlowError::Backend(e.into()))?;
+                            }
                             return Ok(GraphNodeResponse::WaitingForDependencies {
-                                pending_dependencies: dependency_task_ids,
+                                pending_dependencies: pending,
                             });
                         }
 
-                        #[cfg(feature = "tracing")]
-                        tracing::debug!(
-                            prev_node = ?prev_node,
-                            node = ?context.current_node,
-                            deps = ?dependency_task_ids.len(),
-                            fan_in = ?fan_in_node,
-                            "designated_fan_in_handler: Waiting for other dependencies",
-                        );
+                        let dependencies = context
+                            .get_dependency_task_ids(&incoming_nodes)
+                            .into_values()
+                            .collect::<Vec<_>>();
+                        let results = lookup(&mut backend, &dependencies, |results| {
+                            dependencies.iter().all(|id| is_done(results, id))
+                        })
+                        .await?;
 
-                        let results = backend
-                            .wait_for(dependency_task_ids.values().cloned().collect::<Vec<_>>())
-                            .collect::<Vec<_>>()
-                            .await
-                            .into_iter()
-                            .collect::<Result<Vec<_>, _>>()
-                            .map_err(|e| GraphFlowError::Backend(e.into()))?;
-
-                        #[cfg(feature = "tracing")]
-                        tracing::debug!(
-                            prev_node = ?prev_node,
-                            node = ?context.current_node,
-                            deps = ?dependency_task_ids.len(),
-                            results = ?results.len(),
-                            fan_in = ?fan_in_node,
-                            "Found results",
-                        );
                         if results.iter().all(|s| matches!(s.status, Status::Done)) {
                             let sorted_results = {
                                 // Match the order of incoming_nodes by matching NodeIndex
@@ -438,8 +579,8 @@ where
                                         Ok(task_result)
                                     })
                                     .collect::<Result<Vec<_>, GraphFlowError>>();
-                                // Nothing reschedules this designated task, so a
-                                // waiting response here would stall the join.
+                                // Nothing reschedules the join, so a waiting
+                                // response here would stall it.
                                 match res {
                                     Ok(v) => v,
                                     Err(error) => {
@@ -495,6 +636,7 @@ where
                     tracing::debug!("Single start node detected, proceeding with execution");
                     let mut context = GraphFlowContext::new(req.task_id().cloned());
                     context.current_node = start_nodes[0];
+                    start_execution::<_, Id>(&graph, &mut context);
                     req.inject_metadata(&context)?;
                     let response = Self::handle_task(&mut graph, req).await?;
                     #[cfg(feature = "tracing")]
@@ -503,13 +645,11 @@ where
                 } else {
                     #[cfg(feature = "tracing")]
                     tracing::debug!("Multiple nodes detected, proceeding with fan_out_entry_nodes");
-                    let new_node_task_ids = fan_out_entry_nodes(
-                        &backend,
-                        &start_nodes,
-                        &GraphFlowContext::new(req.task_id().cloned()),
-                        &req.args,
-                    )
-                    .await?;
+                    let mut context = GraphFlowContext::new(req.task_id().cloned());
+                    assign_ids::<_, Id>(&graph, &mut context, &start_nodes);
+                    let new_node_task_ids =
+                        fan_out_entry_nodes(&backend, &graph, &start_nodes, &context, &req.args)
+                            .await?;
                     return Ok(GraphNodeResponse::EntryFanOut {
                         node_task_ids: new_node_task_ids,
                     });
@@ -518,8 +658,11 @@ where
             // At this point we know a node was executed and we have its context
             // We need to figure out the outgoing nodes and enqueue tasks for them
             let current_node = context.current_node;
+            // A node that depends on this one several times gets one task.
+            let mut seen = HashSet::new();
             let outgoing_nodes = graph
                 .neighbors_directed(current_node, Direction::Outgoing)
+                .filter(|node| seen.insert(*node))
                 .collect::<Vec<_>>();
 
             match outgoing_nodes.len() {
@@ -542,11 +685,7 @@ where
                             GraphFlowError::Metadata("Graph progress position overflow".into())
                         })?;
                     new_context.is_initial = false;
-                    if graph
-                        .neighbors_directed(next_node, Direction::Incoming)
-                        .count()
-                        > 1
-                    {
+                    if is_join(&graph, next_node) {
                         if let Some(current_task_id) = current_task_id {
                             new_context
                                 .node_task_ids
@@ -554,10 +693,8 @@ where
                         }
                     }
 
-                    let task = TaskBuilder::new(compact)
-                        .task_id(B::Id::generate())
-                        .metadata(&new_context)
-                        .build();
+                    let id = successor_id::<_, Id>(&graph, &new_context, next_node);
+                    let task = successor_task::<_, _, Id>(&graph, compact, &new_context, id);
 
                     backend
                         .send(task)
@@ -576,6 +713,7 @@ where
 
                     let next_task_ids = fan_out_next_nodes(
                         &backend,
+                        &graph,
                         outgoing_nodes,
                         &new_context,
                         current_task_id.as_ref(),
@@ -594,8 +732,9 @@ where
     }
 }
 
-async fn fan_out_next_nodes<B, Err, CdcErr>(
+async fn fan_out_next_nodes<B, N, Err, CdcErr>(
     backend: &B,
+    graph: &DiGraph<N, ()>,
     outgoing_nodes: Vec<NodeIndex>,
     context: &GraphFlowContext,
     current_task_id: Option<&TaskId>,
@@ -619,7 +758,7 @@ where
     let mut enqueue_futures = vec![];
     let next_nodes = outgoing_nodes
         .iter()
-        .map(|node| (*node, B::Id::generate()))
+        .map(|&node| (node, successor_id::<_, B::Id>(graph, context, node)))
         .collect::<HashMap<NodeIndex, TaskId>>();
     let mut node_task_ids = context.node_task_ids.clone();
     node_task_ids.extend(next_nodes.clone());
@@ -633,18 +772,16 @@ where
             .get(&outgoing_node)
             .ok_or(GraphFlowError::Service(GraphServiceError::MissingNextNode))?
             .clone();
-        let task = TaskBuilder::new(input.clone())
-            .task_id(task_id)
-            .metadata(&GraphFlowContext {
-                prev_node: context.prev_node,
-                current_node: outgoing_node,
-                completed_nodes: context.completed_nodes.clone(),
-                node_task_ids: node_task_ids.clone(),
-                current_position,
-                is_initial: context.is_initial,
-                root_task_id: context.root_task_id.clone(),
-            })
-            .build();
+        let context = GraphFlowContext {
+            prev_node: context.prev_node,
+            current_node: outgoing_node,
+            completed_nodes: context.completed_nodes.clone(),
+            node_task_ids: node_task_ids.clone(),
+            current_position,
+            is_initial: context.is_initial,
+            root_task_id: context.root_task_id.clone(),
+        };
+        let task = successor_task::<_, _, B::Id>(graph, input.clone(), &context, task_id);
         let mut b = backend.clone();
         enqueue_futures.push(
             async move {
@@ -660,8 +797,9 @@ where
     Ok(next_nodes)
 }
 
-async fn fan_out_entry_nodes<B, Err, CdcErr>(
+async fn fan_out_entry_nodes<B, N, Err, CdcErr>(
     backend: &B,
+    graph: &DiGraph<N, ()>,
     start_nodes: &[NodeIndex],
     context: &GraphFlowContext,
     input: &B::Compact,
@@ -689,7 +827,7 @@ where
     let mut enqueue_futures = vec![];
     let next_nodes = start_nodes
         .iter()
-        .map(|node| (*node, B::Id::generate()))
+        .map(|&node| (node, successor_id::<_, B::Id>(graph, context, node)))
         .collect::<HashMap<NodeIndex, TaskId>>();
     let mut node_task_ids = next_nodes.clone();
     node_task_ids.extend(context.node_task_ids.clone());
@@ -697,18 +835,16 @@ where
         let task_id = next_nodes
             .get(outgoing_node)
             .ok_or(GraphFlowError::Service(GraphServiceError::MissingNextNode))?;
-        let task = TaskBuilder::new(input)
-            .task_id(task_id.clone())
-            .metadata(&GraphFlowContext {
-                prev_node: None,
-                current_node: *outgoing_node,
-                completed_nodes: Default::default(),
-                node_task_ids: node_task_ids.clone(),
-                current_position: context.current_position,
-                is_initial: true,
-                root_task_id: context.root_task_id.clone(),
-            })
-            .build();
+        let context = GraphFlowContext {
+            prev_node: None,
+            current_node: *outgoing_node,
+            completed_nodes: Default::default(),
+            node_task_ids: node_task_ids.clone(),
+            current_position: context.current_position,
+            is_initial: true,
+            root_task_id: context.root_task_id.clone(),
+        };
+        let task = successor_task::<_, _, B::Id>(graph, input, &context, task_id.clone());
         let mut b = backend.clone();
         enqueue_futures.push(
             async move {
