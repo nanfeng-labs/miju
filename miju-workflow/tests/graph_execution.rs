@@ -64,6 +64,37 @@ fn assert_empty(backend: &mut BackendType) {
     assert!(Backend::poll_next(backend, &mut cx, &WorkerContext::new("empty")).is_pending());
 }
 
+/// Run a join's checks after all its dependencies are stored, then the one join
+/// task they may enqueue between them.
+async fn run_join(
+    service: &RootService,
+    queue: &mut BackendType,
+    checks: Vec<Task<Vec<u8>>>,
+) -> GraphNodeResponse {
+    for check in checks {
+        assert_eq!(
+            tokio::time::timeout(DEADLINE, service.clone().oneshot(check))
+                .await
+                .unwrap()
+                .unwrap(),
+            GraphNodeResponse::WaitingForDependencies {
+                pending_dependencies: HashMap::new(),
+            }
+        );
+    }
+    let join = next_task(queue).await;
+    assert_empty(queue);
+    let context = GraphFlowContext::extract(join.metadata()).unwrap();
+    assert_eq!(
+        context.node_task_ids.get(&context.current_node),
+        join.task_id()
+    );
+    tokio::time::timeout(DEADLINE, service.clone().oneshot(join))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 fn request(value: &[u8], context: &GraphFlowContext) -> Task<Vec<u8>> {
     TaskBuilder::new(value.to_vec())
         .metadata(context)
@@ -143,14 +174,14 @@ async fn single_edge_into_join_records_current_predecessor_id() {
         .oneshot(TaskBuilder::new(b"7".to_vec()).build())
         .await
         .unwrap();
-    let mut joins = Vec::new();
+    let mut checks = Vec::new();
     let mut predecessor_ids = Vec::new();
-    // Store every actual branch result before dispatching either join task.
+    // Store every actual branch result before either check of the join.
     for _ in 0..4 {
         let task = next_task(&mut queue).await;
         let context = GraphFlowContext::extract(task.metadata()).unwrap();
         if context.current_node == join.id() {
-            joins.push(task);
+            checks.push(task);
         } else {
             let id = task.task_id().unwrap().to_string();
             if context.current_node == left.id() || context.current_node == right_tail.id() {
@@ -165,22 +196,17 @@ async fn single_edge_into_join_records_current_predecessor_id() {
             );
         }
     }
-    joins.push(next_task(&mut queue).await);
+    checks.push(next_task(&mut queue).await);
     assert_eq!(predecessor_ids.len(), 2);
     for id in predecessor_ids {
         assert_eq!(store.get(&id).unwrap().status, Status::Done);
     }
-    let mut complete = Vec::new();
-    for task in joins {
-        let response = tokio::time::timeout(DEADLINE, service.clone().oneshot(task))
-            .await
-            .unwrap()
-            .unwrap();
-        if let GraphNodeResponse::Complete { result } = response {
-            complete.push(result);
+    assert_eq!(
+        run_join(&service, &mut queue, checks).await,
+        GraphNodeResponse::Complete {
+            result: json!(1430)
         }
-    }
-    assert_eq!(complete, vec![json!(1430)]);
+    );
     assert_empty(&mut queue);
 }
 
@@ -214,7 +240,7 @@ async fn assert_fan_out_join_uses_current_predecessor(stale_predecessor: bool) {
         .oneshot(TaskBuilder::new(b"7".to_vec()).build())
         .await
         .unwrap();
-    let mut joins = Vec::new();
+    let mut checks = Vec::new();
     let mut predecessor_ids = Vec::new();
     let mut side_history = None;
     let mut side_results = Vec::new();
@@ -241,7 +267,7 @@ async fn assert_fan_out_join_uses_current_predecessor(stale_predecessor: bool) {
                 .build();
         }
         if context.current_node == join.id() {
-            joins.push(task);
+            checks.push(task);
             continue;
         }
         let id = task.task_id().unwrap().to_string();
@@ -278,22 +304,17 @@ async fn assert_fan_out_join_uses_current_predecessor(stale_predecessor: bool) {
         side_results,
         vec![GraphNodeResponse::Complete { result: json!(31) }]
     );
-    assert_eq!(joins.len(), 2);
+    assert_eq!(checks.len(), 2);
     assert_eq!(predecessor_ids.len(), 2);
     for id in predecessor_ids {
         assert_eq!(store.get(&id).unwrap().status, Status::Done);
     }
-    let mut complete = Vec::new();
-    for task in joins {
-        let response = tokio::time::timeout(DEADLINE, service.clone().oneshot(task))
-            .await
-            .unwrap()
-            .unwrap();
-        if let GraphNodeResponse::Complete { result } = response {
-            complete.push(result);
+    assert_eq!(
+        run_join(&service, &mut queue, checks).await,
+        GraphNodeResponse::Complete {
+            result: json!(1430)
         }
-    }
-    assert_eq!(complete, vec![json!(1430)]);
+    );
     assert_empty(&mut queue);
 }
 
@@ -624,7 +645,7 @@ async fn repeated_fan_out_joins_use_their_own_results() {
     let mut queue = backend.clone();
     let service = graph.into_service(backend).service;
     let mut context = GraphFlowContext::new(Some(TaskId::from_string("root")));
-    let mut joins = Vec::new();
+    let mut executions = Vec::new();
     for input in [b"7", b"9"] {
         let GraphNodeResponse::FanOut { node_task_ids, .. } = service
             .clone()
@@ -645,26 +666,25 @@ async fn repeated_fan_out_joins_use_their_own_results() {
                 Ok(serde_json::to_value(response).unwrap()),
             );
         }
-        joins.push([next_task(&mut queue).await, next_task(&mut queue).await]);
+        executions.push(vec![
+            next_task(&mut queue).await,
+            next_task(&mut queue).await,
+        ]);
         context.node_task_ids = node_task_ids;
     }
     // Both executions finish their branches before any join selects results.
-    for (tasks, expected) in joins.into_iter().zip([1410, 1812]) {
-        let mut complete = Vec::new();
-        for task in tasks {
-            let response = tokio::time::timeout(DEADLINE, service.clone().oneshot(task))
-                .await
-                .unwrap()
-                .unwrap();
-            if let GraphNodeResponse::Complete { result } = response {
-                complete.push(result);
+    for (checks, expected) in executions.into_iter().zip([1410, 1812]) {
+        assert_eq!(
+            run_join(&service, &mut queue, checks).await,
+            GraphNodeResponse::Complete {
+                result: json!(expected)
             }
-        }
-        assert_eq!(complete, vec![json!(expected)]);
+        );
     }
     assert_empty(&mut queue);
 }
 
+/// A join whose assigned ID is the one [`request`] uses.
 fn fan_in_fixture() -> (RootService, Arc<ResultStore>, GraphFlowContext) {
     let graph = GraphFlow::new("join");
     let left = graph.add_task(|value: u32| async move { value });
@@ -682,8 +702,17 @@ fn fan_in_fixture() -> (RootService, Arc<ResultStore>, GraphFlowContext) {
     context.node_task_ids = HashMap::from([
         (NodeIndex::new(0), TaskId::from_string("left")),
         (NodeIndex::new(1), TaskId::from_string("right")),
+        (NodeIndex::new(2), TaskId::from_string("request")),
     ]);
     (graph.into_service(backend).service, store, context)
+}
+
+/// A check of the join that `context` describes.
+fn check(context: &GraphFlowContext) -> Task<Vec<u8>> {
+    TaskBuilder::new(b"0".to_vec())
+        .metadata(context)
+        .task_id(TaskId::from_string("check"))
+        .build()
 }
 
 fn store_result(
@@ -842,13 +871,10 @@ async fn fan_in_waits_for_results_and_orders_values_by_edge_insertion() {
             Ok(serde_json::to_value(right).unwrap()),
         );
         let mut future = Box::pin(service.oneshot(request(b"ignored payload", &context)));
-        let wake_count = Arc::new(WakeCount(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&wake_count));
         assert!(
-            future
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker))
-                .is_pending()
+            tokio::time::timeout(Duration::from_millis(50), &mut future)
+                .await
+                .is_err()
         );
         store_result(
             &store,
@@ -856,7 +882,6 @@ async fn fan_in_waits_for_results_and_orders_values_by_edge_insertion() {
             Status::Done,
             Ok(serde_json::to_value(GraphNodeResponse::Complete { result: json!(3) }).unwrap()),
         );
-        assert!(wake_count.0.load(Ordering::SeqCst) > 0);
         assert_eq!(
             tokio::time::timeout(DEADLINE, future)
                 .await
@@ -870,38 +895,70 @@ async fn fan_in_waits_for_results_and_orders_values_by_edge_insertion() {
 }
 
 #[tokio::test]
-async fn fan_in_requires_designated_predecessor_and_complete_id_mapping() {
-    let (service, _store, mut context) = fan_in_fixture();
+async fn join_checks_require_a_predecessor_and_complete_id_mapping() {
+    let (service, store, mut context) = fan_in_fixture();
+    for id in ["left", "right"] {
+        store_result(
+            &store,
+            id,
+            Status::Done,
+            Ok(serde_json::to_value(GraphNodeResponse::Complete { result: json!(3) }).unwrap()),
+        );
+    }
     context.prev_node = None;
     assert!(matches!(
-        service.clone().oneshot(request(b"0", &context)).await,
+        service.clone().oneshot(check(&context)).await,
         Err(GraphFlowError::Service(
             GraphServiceError::MissingPreviousNode
         ))
     ));
-    context.prev_node = Some(NodeIndex::new(0));
-    assert_eq!(
-        tokio::time::timeout(DEADLINE, service.clone().oneshot(request(b"0", &context)))
-            .await
-            .unwrap()
-            .unwrap(),
-        GraphNodeResponse::WaitingForDependencies {
-            pending_dependencies: context.node_task_ids.clone(),
-        }
-    );
+    // Without the ID of a dependency, of the join itself or of any node, no later
+    // check can complete the join, so it is an error.
     context.prev_node = Some(NodeIndex::new(1));
-    context.node_task_ids.clear();
-    // Nothing reschedules the designated task, so missing IDs are an error.
-    assert!(matches!(
-        service.oneshot(request(b"0", &context)).await,
-        Err(GraphFlowError::Service(
-            GraphServiceError::MissingIncomingTaskId
-        ))
-    ));
+    for missing in [vec![0], vec![1], vec![2], vec![0, 1, 2]] {
+        let mut context = context.clone();
+        for node in missing {
+            context.node_task_ids.remove(&NodeIndex::new(node));
+        }
+        assert!(matches!(
+            service.clone().oneshot(check(&context)).await,
+            Err(GraphFlowError::Service(
+                GraphServiceError::MissingIncomingTaskId
+            ))
+        ));
+    }
 }
 
 #[tokio::test]
-async fn fan_in_propagates_invalid_responses_failed_status_and_backend_errors() {
+async fn join_checks_report_unfinished_and_failed_dependencies() {
+    let (service, store, mut context) = fan_in_fixture();
+    context.prev_node = Some(NodeIndex::new(0));
+    store_result(
+        &store,
+        "left",
+        Status::Done,
+        Ok(serde_json::to_value(GraphNodeResponse::Complete { result: json!(3) }).unwrap()),
+    );
+    let run = |task| tokio::time::timeout(DEADLINE, service.clone().oneshot(task));
+    let unfinished = GraphNodeResponse::WaitingForDependencies {
+        pending_dependencies: HashMap::from([(NodeIndex::new(1), TaskId::from_string("right"))]),
+    };
+    assert_eq!(run(check(&context)).await.unwrap().unwrap(), unfinished);
+    store_result(&store, "right", Status::Running, Err("running".to_owned()));
+    assert_eq!(run(check(&context)).await.unwrap().unwrap(), unfinished);
+    for status in [Status::Failed, Status::Killed] {
+        store_result(&store, "right", status, Err("handler failed".to_owned()));
+        assert!(matches!(
+            run(check(&context)).await.unwrap(),
+            Err(GraphFlowError::Service(
+                GraphServiceError::DependencyTaskFailed(_)
+            ))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn fan_in_propagates_invalid_responses() {
     let (service, store, context) = fan_in_fixture();
     store_result(
         &store,
@@ -930,30 +987,12 @@ async fn fan_in_propagates_invalid_responses_failed_status_and_backend_errors() 
             ))
         ));
     }
-    for (status, value) in [
-        (
-            Status::Failed,
-            serde_json::to_value(GraphNodeResponse::Complete { result: json!(20) }).unwrap(),
-        ),
-        (Status::Done, json!("invalid response")),
-    ] {
-        store_result(&store, "right", status, Ok(value));
-        assert!(matches!(
-            service.clone().oneshot(request(b"0", &context)).await,
-            Err(GraphFlowError::Service(
-                GraphServiceError::DependencyTaskFailed(_)
-            ))
-        ));
-    }
-    store_result(
-        &store,
-        "right",
-        Status::Failed,
-        Err("handler failed".to_owned()),
-    );
+    store_result(&store, "right", Status::Done, Ok(json!("invalid response")));
     assert!(matches!(
         service.oneshot(request(b"0", &context)).await,
-        Err(GraphFlowError::Backend(_))
+        Err(GraphFlowError::Service(
+            GraphServiceError::DependencyTaskFailed(_)
+        ))
     ));
 }
 

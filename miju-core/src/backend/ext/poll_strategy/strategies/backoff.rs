@@ -9,6 +9,10 @@ use rand::RngExt;
 
 use crate::backend::ext::poll_strategy::{PollSnapshot, PollStrategy};
 
+/// The longest single wait, about 30 years. Timers cannot represent a deadline
+/// that is much further away.
+const MAX_WAIT: Duration = Duration::from_secs(86400 * 365 * 30);
+
 /// A polling strategy that applies exponential backoff to an inner interval strategy
 #[derive(Debug)]
 pub struct BackoffStrategy {
@@ -110,6 +114,9 @@ impl BackoffConfig {
     }
 
     /// Set the multiplier for exponential backoff
+    ///
+    /// When the multiplied delay is not a valid duration, for example because it
+    /// is too long, negative or not a number, the maximum delay is used instead.
     #[must_use]
     pub fn with_multiplier(mut self, multiplier: f64) -> Self {
         self.multiplier = multiplier;
@@ -126,11 +133,12 @@ impl BackoffConfig {
     /// Calculate the next delay with backoff and jitter
     fn next_delay(&self, default_delay: Duration, current_delay: Duration, idle: bool) -> Duration {
         let base_delay = if idle {
-            let next = Duration::from_secs_f64(current_delay.as_secs_f64() * self.multiplier);
-            next.min(self.max_delay)
+            Duration::try_from_secs_f64(current_delay.as_secs_f64() * self.multiplier)
+                .map_or(self.max_delay, |next| next.min(self.max_delay))
         } else {
             default_delay
-        };
+        }
+        .min(MAX_WAIT);
 
         if self.jitter_factor > 0.0 {
             let jitter_range = base_delay.as_secs_f64() * self.jitter_factor;

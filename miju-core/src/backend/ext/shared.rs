@@ -77,6 +77,8 @@ struct Inner<B> {
     wakers: DashMap<(usize, Operation), Waker>,
     relay: Arc<WakeRelay>,
     next_key: std::sync::atomic::AtomicUsize,
+    // One handle has seen the end of the input. Accessed under the backend lock.
+    ended: AtomicBool,
 }
 
 impl<B> Inner<B> {
@@ -129,6 +131,8 @@ impl<B> Drop for NotifyOnUnlock<'_, B> {
 /// follows readiness is not rejected for lack of capacity.
 /// Because other handles still use that backend, `poll_close`
 /// flushes it instead of closing it, and may wait for backpressure like `poll_flush`.
+/// When the backend ends its input, every handle reports the end without polling
+/// the backend for tasks again.
 /// Each polling operation keeps its own waker, so backend and sink waits on the
 /// same handle can progress independently. Re-polling one operation replaces only
 /// its waker. Backend notifications wake registered handles through one shared relay;
@@ -181,6 +185,7 @@ where
                 next_key: AtomicUsize::new(1),
                 wakers: Default::default(),
                 relay: Default::default(),
+                ended: AtomicBool::new(false),
             }
             .into(),
             waker_key: 0,
@@ -283,8 +288,18 @@ where
         let _notify;
         let mut guard = ready!(Self::poll_lock(&self.inner, key, cx));
         _notify = NotifyOnUnlock::new(&self.inner);
+        if self.inner.ended.load(Ordering::Acquire) {
+            return Poll::Ready(None);
+        }
         let waker = self.inner.relay.register(key, cx);
-        guard.poll_next(&mut Context::from_waker(&waker), worker)
+        let next = guard.poll_next(&mut Context::from_waker(&waker), worker);
+        if matches!(next, Poll::Ready(None)) {
+            // An ended backend must not be polled again and wakes nobody, so
+            // handles still waiting for a task learn about the end here.
+            self.inner.ended.store(true, Ordering::Release);
+            self.inner.relay.notified.swap(true, Ordering::AcqRel);
+        }
+        next
     }
 
     fn poll_close(

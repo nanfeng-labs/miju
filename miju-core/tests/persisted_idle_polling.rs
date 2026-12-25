@@ -1,6 +1,8 @@
 //! An idle Persisted driver fetches again on a polling strategy's schedule,
 //! independently of its heartbeat interval, and waits for that wakeup after
-//! an empty batch even when the storage round trip completes later.
+//! an empty batch even when the storage round trip completes later. A request that
+//! arrives during a fetch starts another one, and workers that share a driver
+//! each hear of an empty batch once instead of fetching in turns.
 
 #![cfg(feature = "sleep")]
 
@@ -16,15 +18,20 @@ use std::{
 };
 
 use futures_channel::mpsc;
+use futures_util::{stream, task::noop_waker_ref};
 use miju_core::{
     backend::{
         Backend, BackendConfig, WireFormatBackend,
         codec::Codec,
-        ext::{BackendExt, poll_strategy::FutureStrategy},
+        ext::{
+            BackendExt,
+            poll_strategy::{FutureStrategy, Strategy},
+        },
         finalize::Durable,
         persistence::{Persisted, Persistence, TaskEvent, TaskPersistLayer},
     },
     error::WorkerError,
+    monitor::Monitor,
     task::{Task, builder::TaskBuilder, data::Data},
     worker::{builder::WorkerBuilder, context::WorkerContext},
 };
@@ -52,10 +59,12 @@ impl Persistence for Provider {
 
     async fn fetch_next(&mut self, _: &WorkerContext) -> io::Result<Vec<Task<u32>>> {
         self.fetches.fetch_add(1, Ordering::SeqCst);
+        // The database reads its rows before the reply travels back.
+        let rows = self.tasks.lock().unwrap().pop_front().into_iter().collect();
         if let Some(latency) = self.latency {
             tokio::time::sleep(latency).await;
         }
-        Ok(self.tasks.lock().unwrap().pop_front().into_iter().collect())
+        Ok(rows)
     }
 
     async fn reenqueue_abandoned(
@@ -140,7 +149,7 @@ impl BackendConfig for Adapter {
     }
 
     fn middleware(&mut self, _: &mut WorkerContext) -> Self::Layer {
-        self.0.layer(NumberCodec, 4)
+        self.0.shared_layer(NumberCodec, 4)
     }
 }
 
@@ -313,4 +322,156 @@ async fn slow_empty_fetch_waits_for_the_polling_interval() {
     // The first fetch plus about one per 100ms tick.
     let count = slow_idle_fetches(Some(Duration::from_millis(100))).await;
     assert!(count <= 7, "{count} fetches in 500ms");
+}
+
+#[tokio::test]
+async fn notification_during_a_fetch_starts_another_fetch() {
+    let provider = Provider {
+        latency: Some(Duration::from_millis(50)),
+        ..Provider::default()
+    };
+    let tasks = provider.tasks.clone();
+    let ran = Ran::default();
+    let (notify, notifications) = mpsc::unbounded::<()>();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let worker = tokio::spawn(
+        WorkerBuilder::new("notified")
+            .backend(Adapter(Persisted::new(provider)).poll_with_stream(notifications))
+            .data(ran.clone())
+            .build(record)
+            .run_until(async move {
+                let _ = stopped.await;
+                Ok::<(), WorkerError>(())
+            }),
+    );
+    // The first fetch has read its rows, and its reply is still on the way.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    tasks
+        .lock()
+        .unwrap()
+        .push_back(TaskBuilder::new(7).task_id(1u64.into()).build());
+    notify.unbounded_send(()).unwrap();
+    let observed = wait_for_first_run(&ran).await;
+    stop.send(()).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(observed, [7]);
+}
+
+#[tokio::test]
+async fn waking_a_worker_during_a_fetch_starts_another_fetch() {
+    let provider = Provider {
+        latency: Some(Duration::from_millis(50)),
+        ..Provider::default()
+    };
+    let tasks = provider.tasks.clone();
+    let ran = Ran::default();
+    let data = ran.clone();
+    let monitor = Monitor::new().register(move |_| {
+        WorkerBuilder::new("woken")
+            .backend(Adapter(Persisted::new(provider.clone())))
+            .data(data.clone())
+            .build(record)
+    });
+    let context = monitor.context();
+    let running = tokio::spawn(monitor.run());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    tasks
+        .lock()
+        .unwrap()
+        .push_back(TaskBuilder::new(7).task_id(1u64.into()).build());
+    context.wake_worker(&context.workers()[0].name()).unwrap();
+    let observed = wait_for_first_run(&ran).await;
+    context.shutdown().unwrap();
+    running.await.unwrap().unwrap();
+    assert_eq!(observed, [7]);
+}
+
+#[tokio::test]
+async fn exhausted_strategy_does_not_ask_for_more_fetches() {
+    let provider = Provider {
+        latency: Some(Duration::from_millis(5)),
+        ..Provider::default()
+    };
+    let fetches = provider.fetches.clone();
+    let strategy = Strategy::new().stream(stream::empty::<()>());
+    let worker = WorkerContext::new("exhausted");
+    let run = tokio::spawn(
+        WorkerBuilder::new(&worker)
+            .backend(Adapter(Persisted::new(provider)).poll_with_strategy(strategy))
+            .data(Ran::default())
+            .build(record)
+            .run(),
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let count = fetches.load(Ordering::SeqCst);
+    worker.stop().unwrap();
+    run.await.unwrap().unwrap();
+    assert!(count <= 2, "{count} fetches in 500ms");
+}
+
+#[tokio::test]
+async fn an_empty_fetch_answers_each_worker_once() {
+    fn poll(driver: &mut Adapter, worker: &WorkerContext) {
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(driver.poll_ready(&mut cx, worker).is_ready());
+        assert!(driver.poll_next(&mut cx, worker).is_pending());
+    }
+    let provider = Provider {
+        latency: Some(Duration::from_millis(5)),
+        ..Provider::default()
+    };
+    let fetches = provider.fetches.clone();
+    let count = || fetches.load(Ordering::SeqCst);
+    let mut driver = Adapter(Persisted::new(provider));
+    let (first, second) = (WorkerContext::new("first"), WorkerContext::new("second"));
+    poll(&mut driver, &first);
+    poll(&mut driver, &second);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Its completion wakes both workers, whichever of them started it.
+    poll(&mut driver, &second);
+    poll(&mut driver, &first);
+    assert_eq!(count(), 1);
+    // A later wakeup has another cause.
+    poll(&mut driver, &first);
+    assert_eq!(count(), 2);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    poll(&mut driver, &first);
+    assert_eq!(count(), 2);
+    // A worker that was busy when the fetch ended needs a current answer.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    poll(&mut driver, &second);
+    assert_eq!(count(), 3);
+}
+
+#[cfg(feature = "shared")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_workers_sharing_a_driver_wait_for_the_next_heartbeat() {
+    let provider = Provider {
+        latency: Some(Duration::from_millis(5)),
+        ..Provider::default()
+    };
+    let fetches = provider.fetches.clone();
+    let shared = Adapter(Persisted::new(provider)).shared();
+    let workers: Vec<_> = ["a", "b", "c", "d"].map(WorkerContext::new).into();
+    let runs: Vec<_> = workers
+        .iter()
+        .map(|worker| {
+            tokio::spawn(
+                WorkerBuilder::new(worker)
+                    .backend(shared.clone())
+                    .data(Ran::default())
+                    .build(record)
+                    .run(),
+            )
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let count = fetches.load(Ordering::SeqCst);
+    for worker in &workers {
+        worker.stop().unwrap();
+    }
+    for run in runs {
+        run.await.unwrap().unwrap();
+    }
+    assert!(count <= 8, "{count} fetches in 500ms");
 }
