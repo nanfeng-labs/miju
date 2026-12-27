@@ -22,7 +22,7 @@ tracing = ["dep:tracing"]
 ## Track and cancel individual running tasks
 task-context = ["dep:dashmap"]
 ## Share a backend through cloneable handles
-shared = ["dep:dashmap"]
+shared = ["dep:dashmap", "tokio/rt"]
 ## Enable serialization for task contexts, metadata, and enabled ID types
 serde = ["dep:serde", "ulid?/serde", "uuid?/serde"]
 ## Enable ulid support for task ids (requires Rust 1.89)
