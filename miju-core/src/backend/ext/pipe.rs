@@ -144,7 +144,8 @@ use std::{
 };
 
 use crate::backend::turn::{
-    Handle, IdleEnd, NotifyOnDrop, Operation, PATIENCE, PausePolls, Purpose, Turns, WRITES_PER_WAIT,
+    Handle, IdleEnd, NotifyOnDrop, Operation, PATIENCE, PausePolls, Purpose, Turns,
+    WRITES_PER_WAIT, flush_for_room, give_way, is_for_room,
 };
 use crate::backend::*;
 use crate::error::BoxDynError;
@@ -491,9 +492,14 @@ const FLUSH_TIME: Duration = Duration::from_secs(1);
 struct Room {
     /// There was none when somebody last asked.
     full: bool,
+    /// There was some when somebody last asked, and no task has been sent since.
+    has_room: bool,
     /// A flush has succeeded since then. After it, the sink got no task and has woken
     /// nobody.
     flushed: bool,
+    /// The last flush was only for room, and another layer may have given way to its own
+    /// users. The sink may still hold tasks from before the pipe.
+    gave_way: bool,
     /// Exists while somebody needs room.
     retry: Option<Retry>,
     /// The same for a producer.
@@ -618,6 +624,7 @@ impl Room {
         }
         let was_full = self.full;
         let mut answer = ready(sink, cx);
+        user.asked_for_room();
         self.note_answer(&answer);
         if matches!(answer, Poll::Ready(Ok(()))) && !user.is_due() {
             // Whoever waits longer may not have been polled yet.
@@ -651,6 +658,21 @@ impl Room {
         Poll::Pending
     }
 
+    /// Whether a worker without tasks in the sink leaves it alone, as whoever waits for room
+    /// does in a pause.
+    fn is_in_pause(&mut self, turns: &Turns) -> bool {
+        let Some(flushing) = self.flushing.as_mut().filter(|_| self.full) else {
+            return false;
+        };
+        let relay = waker_ref(&turns.relay);
+        flushing.poll_timer(&mut Context::from_waker(&relay));
+        if !flushing.may_be_polled(turns) {
+            return true;
+        }
+        flushing.polls.note_poll(&turns.wakers);
+        false
+    }
+
     /// Flushes `sink` for `user`, which needs room, and returns what `user` has to know.
     fn make_room<T>(
         &mut self,
@@ -663,13 +685,15 @@ impl Room {
         if let Some(flushing) = &mut self.flushing {
             flushing.polls.note_poll(&turns.wakers);
         }
-        let Poll::Ready(result) = flush(sink, cx) else {
+        let (flushed, gave_way) = flush_for_room(|| flush(sink, cx));
+        let Poll::Ready(result) = flushed else {
             let start = || Flushing::new(!user.is_due());
             let flushing = self.flushing.get_or_insert_with(start);
             let relay = waker_ref(&turns.relay);
             flushing.poll_timer(&mut Context::from_waker(&relay));
             return Poll::Pending;
         };
+        self.gave_way = gave_way;
         self.note_flush(turns, result.is_ok());
         Poll::Ready(if user.is_due() || user.has_failed() && result.is_ok() {
             turns.finish(user, result)
@@ -689,6 +713,7 @@ impl Room {
     /// Notes whether the sink has room.
     fn note_answer(&mut self, answer: &Poll<Result<(), PipeError>>) {
         let was_full = std::mem::replace(&mut self.full, answer.is_pending());
+        self.has_room = matches!(answer, Poll::Ready(Ok(())));
         self.flushed &= self.full;
         if !self.full {
             self.retry = None;
@@ -1034,6 +1059,7 @@ where
                             return Poll::Ready(Err(inner(e)));
                         }
 
+                        room.has_room = false;
                         unwritten.fetch_add(1, Ordering::Relaxed);
                         moves += 1;
                         trace!("poll_next: task sent to destination");
@@ -1054,7 +1080,13 @@ where
             }
             // Then the pipe may have stopped for this flush only.
             let waits_for_flush = is_unwritten();
-            let result = ready!(flush(into, into_cx));
+            if !piped.is_due() && room.is_in_pause(turns) {
+                return Poll::Pending;
+            }
+            // Without tasks in the sink, the pipe asks for nothing.
+            let (flushed, gave_way) = flush_for_room(|| flush(into, into_cx));
+            let result = ready!(flushed);
+            room.gave_way = gave_way;
             if sends_none {
                 if !at_limit {
                     // Whoever still waits asks again now. At the limit, the pipe may have
@@ -1260,11 +1292,23 @@ impl<Dst, S> Pipe<Dst, S> {
             }
             Poll::Ready(match operation {
                 Operation::SinkFlush => {
-                    if room.flushed && !pushed.has_failed() {
+                    if is_for_room() && !pushed.is_due() && !pushed.has_failed() {
+                        if room.full {
+                            // Whoever waits for room here flushes the sink.
+                            give_way();
+                            return Poll::Ready(Ok(()));
+                        }
+                        if room.has_room {
+                            ready!(turns.poll_leave_room(pushed));
+                            room.has_room = false;
+                        }
+                    }
+                    if room.flushed && !room.gave_way && !pushed.has_failed() {
                         // The sink holds nothing since the last flush.
                         return Poll::Ready(Ok(()));
                     }
                     let result = ready!(flush(into, cx));
+                    room.gave_way = is_for_room();
                     room.finish(turns, pushed, piped, result)
                 }
                 Operation::SinkClose => {
@@ -1276,8 +1320,11 @@ impl<Dst, S> Pipe<Dst, S> {
                         in_break = true;
                         return Poll::Pending;
                     }
+                    let was_full = room.full;
                     let answer = room.poll(turns, pushed, into, cx, ready, flush);
-                    if answer.is_ready() {
+                    if answer.is_ready() && was_full {
+                        // The worker may wait for the same answer. If it waits for the end of
+                        // a flush instead, waking it each time would never let it rest.
                         turns.wake(piped);
                     }
                     ready!(answer)
@@ -1319,6 +1366,7 @@ where
         }
         // The task may need a flush, also if the sink was not ready any more.
         room.flushed = false;
+        room.has_room = false;
         writes.begin(idle);
         turns
             .send(pushed, None, || into.start_send_unpin(item))
@@ -1894,6 +1942,193 @@ mod tests {
             assert_eq!(poll(&mut room, cx), calls);
             ArcWake::wake_by_ref(&turns.wakers.backend);
             assert_eq!(poll(&mut room, cx), if calls == all { "rfr" } else { "r" });
+        }
+    }
+
+    /// It does not cut the pauses short in which the sink gets room.
+    #[test]
+    fn a_worker_without_tasks_makes_the_pauses_of_a_flush_for_room() {
+        let turns = Turns::default();
+        let mut room = Room {
+            full: true,
+            ..Room::default()
+        };
+        assert!(!room.is_in_pause(&turns), "nobody flushes for room");
+        room.flushing = Some(Flushing::new(false));
+        assert!(!room.is_in_pause(&turns), "the flush goes on");
+
+        let end_time = |room: &mut Room| {
+            let timer = &mut room.flushing.as_mut().unwrap().timer;
+            timer.reset(Duration::ZERO);
+            let cx = &mut Context::from_waker(noop_waker_ref());
+            while timer.poll_unpin(cx).is_pending() {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        };
+        end_time(&mut room);
+        assert!(room.is_in_pause(&turns));
+        // The flush may have an end.
+        for _ in 0..4 {
+            ArcWake::wake_by_ref(&turns.wakers.sink);
+            assert!(!room.is_in_pause(&turns));
+            assert!(room.is_in_pause(&turns), "one wake-up allows one poll");
+        }
+        ArcWake::wake_by_ref(&turns.wakers.sink);
+        assert!(room.is_in_pause(&turns));
+        end_time(&mut room);
+        assert!(!room.is_in_pause(&turns), "the pause has an end");
+
+        end_time(&mut room);
+        assert!(room.is_in_pause(&turns));
+        room.full = false;
+        assert!(!room.is_in_pause(&turns), "nobody needs room");
+    }
+
+    #[derive(Default)]
+    struct ByHand {
+        has_room: bool,
+        fails: bool,
+        /// It is another layer whose users wait for room.
+        gives_way: bool,
+        /// Its flush does not end.
+        is_slow: bool,
+        flushes: usize,
+    }
+
+    impl Sink<()> for ByHand {
+        type Error = std::fmt::Error;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            if self.has_room {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn start_send(self: Pin<&mut Self>, (): ()) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            if self.gives_way && is_for_room() {
+                give_way();
+                return Poll::Ready(Ok(()));
+            }
+            self.flushes += 1;
+            if self.is_slow {
+                return Poll::Pending;
+            }
+            Poll::Ready(if self.fails {
+                Err(std::fmt::Error)
+            } else {
+                Ok(())
+            })
+        }
+
+        fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    /// Another layer around the pipe flushes it to get room.
+    #[test]
+    fn a_flush_for_room_of_another_layer_leaves_the_sink_to_the_pipe() {
+        let cx = &mut Context::from_waker(noop_waker_ref());
+        let mut pipe = Pipe::new(stream::pending::<()>(), ByHand::default());
+        let gives_way = |pipe: &mut Pipe<ByHand, _>, cx: &mut Context<'_>| {
+            let before = pipe.into.flushes;
+            let (flushed, gave_way) = flush_for_room(|| pipe.poll_flush_unpin(cx));
+            assert!(flushed.is_ready());
+            assert_eq!(pipe.into.flushes == before, gave_way);
+            gave_way
+        };
+        assert!(!gives_way(&mut pipe, cx), "nobody needs room");
+        assert!(pipe.poll_ready_unpin(cx).is_pending());
+        assert!(gives_way(&mut pipe, cx));
+
+        pipe.into.has_room = true;
+        assert!(pipe.poll_ready_unpin(cx).is_ready());
+        assert!(!gives_way(&mut pipe, cx), "it takes back the room");
+        pipe.start_send_unpin(()).unwrap();
+        assert!(!gives_way(&mut pipe, cx), "there is a task to write");
+        pipe.turns.wait(&mut pipe.piped);
+        assert!(!gives_way(&mut pipe, cx), "the room is used");
+        pipe.turns.relay.leave_line(&mut pipe.piped);
+
+        assert!(pipe.poll_ready_unpin(cx).is_ready());
+        pipe.start_send_unpin(()).unwrap();
+        pipe.into.has_room = false;
+        assert!(pipe.poll_ready_unpin(cx).is_pending());
+        pipe.into.fails = true;
+        assert!(!gives_way(&mut pipe, cx), "there is a task to write");
+        assert!(
+            !gives_way(&mut pipe, cx),
+            "the task has to be written again"
+        );
+    }
+
+    /// The flush of another layer that does not use the room it has found takes it back.
+    #[test]
+    fn a_flush_for_room_leaves_the_room_to_the_worker_for_a_moment() {
+        let cx = &mut Context::from_waker(noop_waker_ref());
+        let into = ByHand {
+            is_slow: true,
+            ..ByHand::default()
+        };
+        let mut pipe = Pipe::new(stream::pending::<()>(), into);
+        pipe.turns = turns_with_a_busy_worker();
+        pipe.piped = pipe.turns.side().of_worker();
+        pipe.pushed = pipe.turns.side().sending_batches();
+        let mut flush = |pipe: &mut Pipe<ByHand, _>| {
+            assert!(flush_for_room(|| pipe.poll_flush_unpin(cx)).0.is_pending());
+            pipe.into.flushes
+        };
+        pipe.turns.wait(&mut pipe.piped);
+        pipe.room.has_room = true;
+        assert_eq!(flush(&mut pipe), 0, "the worker can use the room");
+        let start = Instant::now();
+        while flush(&mut pipe) == 0 {
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        assert!(start.elapsed() < MAX_IDLE, "others may need it");
+        assert!(pipe.turns.relay.wait_for_worker() > MAX_IDLE);
+        pipe.turns.wait(&mut pipe.piped);
+        assert_eq!(flush(&mut pipe), 2, "the flush goes on");
+    }
+
+    /// The sink holds nothing after a flush, but it can after such an answer.
+    #[test]
+    fn an_answer_of_a_layer_that_gives_way_is_no_flush() {
+        let cx = &mut Context::from_waker(noop_waker_ref());
+        let into = ByHand {
+            gives_way: true,
+            ..ByHand::default()
+        };
+        let mut pipe = Pipe::new(stream::pending::<()>(), into);
+        while !pipe.room.gave_way {
+            assert!(pipe.poll_ready_unpin(cx).is_pending());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pipe.into.flushes, 0);
+        // The next flush for room is one, but does not end.
+        (pipe.into.gives_way, pipe.into.is_slow) = (false, true);
+        while pipe.into.flushes == 0 {
+            assert!(pipe.poll_ready_unpin(cx).is_pending());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..3 {
+            assert!(pipe.poll_flush_unpin(cx).is_pending());
+        }
+        pipe.into.is_slow = false;
+        assert!(pipe.poll_flush_unpin(cx).is_ready());
+        let before = pipe.into.flushes;
+        for _ in 0..3 {
+            assert!(pipe.poll_flush_unpin(cx).is_ready());
+            assert_eq!(pipe.into.flushes, before);
         }
     }
 

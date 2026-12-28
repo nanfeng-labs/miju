@@ -3,6 +3,7 @@
 #![cfg(feature = "shared")]
 
 use std::{
+    cell::Cell,
     convert::Infallible,
     fmt::{self, Debug, Formatter},
     future::Future,
@@ -14,7 +15,7 @@ use std::{
 
 use futures_util::{
     FutureExt, Sink, SinkExt, Stream, StreamExt,
-    future::{join_all, poll_fn},
+    future::{join, join_all, poll_fn},
     lock::Mutex as AsyncMutex,
     stream,
     task::noop_waker_ref,
@@ -25,7 +26,7 @@ use miju_core::{
         codec::Codec,
         custom::BackendBuilder,
         ext::{BackendExt, pipe::PipeExt},
-        memory::{MemorySink, MemoryStorageError},
+        memory::{MemorySink, MemoryStorage, MemoryStorageError},
     },
     task::Task,
     worker::context::WorkerContext,
@@ -259,13 +260,14 @@ impl Sink<Task<u32>> for Store {
     }
 }
 
+type Source = Pin<Box<dyn Stream<Item = Result<u32, Infallible>> + Send>>;
 type Boxed = Box<dyn Sink<Task<u32>, Error = MemoryStorageError> + Send + Sync + Unpin>;
 
 fn memory_sink(store: Store) -> MemorySink<u32> {
     MemorySink::new(Arc::new(AsyncMutex::new(Box::new(store) as Boxed)))
 }
 
-macro_rules! shared {
+macro_rules! backend {
     ($store:expr) => {
         BackendBuilder::new()
             .database($store)
@@ -283,7 +285,12 @@ macro_rules! shared {
             .build()
             .unwrap()
             .with_codec(Identity)
-            .shared()
+    };
+}
+
+macro_rules! shared {
+    ($store:expr) => {
+        backend!($store).shared()
     };
 }
 
@@ -340,6 +347,8 @@ each! {
     waits_again(2) => a_memory_sink_handle_waits_again_after_the_flush_of_another, a_shared_handle_waits_again_after_the_flush_of_another, a_nested_handle_waits_again_after_the_flush_of_another;
     written_late(2) => a_memory_sink_handle_gets_the_error_of_a_slow_write, a_shared_handle_gets_the_error_of_a_slow_write, a_nested_handle_gets_the_error_of_a_slow_write;
     answered_and_gone(2) => a_memory_sink_handle_can_leave_with_an_answer, a_shared_handle_can_leave_with_an_answer, a_nested_handle_can_leave_with_an_answer;
+    flushed_on_request(2) => a_flush_of_a_memory_sink_handle_writes_what_was_there, a_flush_of_a_shared_handle_writes_what_was_there, a_flush_of_a_nested_handle_writes_what_was_there;
+    written_by_another(2) => a_memory_sink_handle_makes_no_flush_twice, a_shared_handle_makes_no_flush_twice, a_nested_handle_makes_no_flush_twice;
     gives_up(2) => a_memory_sink_handle_that_gave_up_holds_up_nobody, a_shared_handle_that_gave_up_holds_up_nobody, a_nested_handle_that_gave_up_holds_up_nobody;
 }
 
@@ -858,6 +867,40 @@ async fn answered_and_gone<H: Handle>(store: Store, a: H) {
     }
 }
 
+/// Whoever waits for room flushes the store soon, but somebody asks for a flush now, and has
+/// to know that the store has written everything.
+async fn flushed_on_request<H: Handle>(store: Store, mut a: H) {
+    store.set(|state| state.buffer = vec![8, 9]);
+    let mut b = a.clone();
+    let mut feed = a.feed(Task::new(1));
+    assert!(poll_once(&mut feed).is_pending());
+    assert!(matches!(poll_once(&mut b.flush()), Poll::Ready(Ok(()))));
+    assert_eq!(store.stored(), [8, 9]);
+    soon(feed).await.unwrap();
+}
+
+/// Another handle has written the task already. One more flush could take back what the store
+/// has prepared, and may not end before the store has room. If the handle has found room, it
+/// gives that back.
+async fn written_by_another<H: Handle>(store: Store, mut a: H) {
+    let flushes = || store.get(|state| state.flushes);
+    let mut b = a.clone();
+    for finds_room in [false, true] {
+        feed_all(&mut a, [1]).await;
+        soon(b.send(Task::new(2))).await.unwrap();
+        if finds_room {
+            soon(poll_fn(|cx| a.poll_ready_unpin(cx))).await.unwrap();
+        }
+        let before = flushes();
+        soon(a.flush()).await.unwrap();
+        assert_eq!(flushes(), before + usize::from(finds_room));
+        let before = flushes();
+        soon(a.flush()).await.unwrap();
+        assert_eq!(flushes(), before + 1, "somebody asks for another one");
+    }
+    assert_eq!(store.stored(), [1, 2, 1, 2]);
+}
+
 async fn gives_up<H: Handle>(store: Store, mut a: H) {
     let mut b = a.clone();
     feed_all(&mut a, [1, 2]).await;
@@ -868,6 +911,132 @@ async fn gives_up<H: Handle>(store: Store, mut a: H) {
     soon(b.send(Task::new(4))).await.unwrap();
     assert_eq!(store.stored(), [1, 2, 4]);
     soon(a.flush()).await.unwrap();
+}
+
+/// Another handle has written its task, so it has nothing to flush, but then closing fails.
+#[tokio::test]
+async fn a_memory_sink_handle_flushes_again_after_a_failed_close() {
+    let store = Store::new(3);
+    let mut a = memory_sink(store.clone());
+    let mut b = a.clone();
+    feed_all(&mut a, [1]).await;
+    soon(b.send(Task::new(2))).await.unwrap();
+    store.set(|state| {
+        state.buffer = vec![9];
+        state.down = true;
+    });
+    soon(a.close()).await.unwrap_err();
+    soon(a.flush()).await.unwrap_err();
+    store.set(|state| state.down = false);
+    soon(a.flush()).await.unwrap();
+    assert_eq!(store.stored(), [1, 2, 9]);
+}
+
+/// A layer around a `MemorySink`, which reserves room for whoever asks until a flush.
+struct Around {
+    sink: MemorySink<u32>,
+    /// It has more to do after the sink has reserved room for it.
+    answers_later: bool,
+    has_room: bool,
+}
+
+fn around(sink: &MemorySink<u32>, answers_later: bool) -> MemorySink<u32> {
+    let layer = Around {
+        sink: sink.clone(),
+        answers_later,
+        has_room: false,
+    };
+    MemorySink::new(Arc::new(AsyncMutex::new(Box::new(layer) as Boxed)))
+}
+
+impl Sink<Task<u32>> for Around {
+    type Error = MemoryStorageError;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        ready!(self.sink.poll_ready_unpin(cx))?;
+        if std::mem::replace(&mut self.has_room, true) || !self.answers_later {
+            return Poll::Ready(Ok(()));
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, task: Task<u32>) -> Result<(), Self::Error> {
+        self.has_room = false;
+        self.sink.start_send_unpin(task)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.has_room = false;
+        self.sink.poll_flush_unpin(cx)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.poll_flush(cx)
+    }
+}
+
+/// `handle` has nothing to flush, but it asks for room once before it flushes.
+async fn gives_back_room<H>(mut sink: MemorySink<u32>, mut handle: H, answers_later: bool)
+where
+    H: Sink<Task<u32>, Error: Debug> + Unpin,
+{
+    let asked = poll_fn(|cx| Poll::Ready(handle.poll_ready_unpin(cx))).await;
+    assert_eq!(asked.is_pending(), answers_later);
+    soon(handle.flush()).await.unwrap();
+    soon(sink.send(Task::new(3))).await.unwrap();
+}
+
+/// Another handle has written the task of this one.
+#[tokio::test]
+async fn a_handle_gives_back_room_after_another_one_has_written_its_task() {
+    async fn written_by_another<H: Handle>(mut a: H) -> H {
+        let mut b = a.clone();
+        feed_all(&mut a, [1]).await;
+        soon(b.send(Task::new(2))).await.unwrap();
+        a
+    }
+    for answers_later in [false, true] {
+        let sink = memory_sink(Store::new(100));
+        let layer = around(&sink, answers_later);
+        gives_back_room(sink, written_by_another(layer).await, answers_later).await;
+
+        let sink = memory_sink(Store::new(100));
+        let layer = around(&sink, answers_later);
+        let queue = MemoryStorage::new_with(layer, Box::pin(stream::pending()));
+        let shared = queue.with_codec(Identity).shared();
+        gives_back_room(sink, written_by_another(shared).await, answers_later).await;
+    }
+}
+
+/// The worker of a pipe has written the task of the producer.
+#[tokio::test]
+async fn a_producer_gives_back_room_after_the_worker_has_written_its_task() {
+    for answers_later in [false, true] {
+        let store = Store::new(100);
+        let sink = memory_sink(store.clone());
+        let layer = around(&sink, answers_later);
+        let queue = MemoryStorage::new_with(layer, Box::pin(stream::pending()));
+        let (add, source) = futures_channel::mpsc::unbounded();
+        let source = source.map(Ok::<u32, Infallible>);
+        let mut pipe = source.pipe_to(queue.with_codec(Identity));
+        let worker = WorkerContext::new("worker");
+
+        soon(pipe.feed(Task::new(1))).await.unwrap();
+        add.unbounded_send(2).unwrap();
+        soon(poll_fn(|cx| {
+            let _ = Backend::poll_ready(&mut pipe, cx, &worker);
+            let _ = pipe.poll_next(cx, &worker);
+            cx.waker().wake_by_ref();
+            if store.stored().len() == 2 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }))
+        .await;
+        gives_back_room(sink, pipe, answers_later).await;
+    }
 }
 
 /// The flush for room of a handle writes only what somebody else sent to the store.
@@ -1029,6 +1198,397 @@ async fn others_hear_of_an_answer_to_start_send() {
     // Later it would ask again by itself.
     let sent = tokio::time::timeout(Duration::from_millis(500), &mut waits).await;
     sent.expect("somebody woke it").unwrap().unwrap();
+}
+
+/// Asks for tasks to work on, which nobody has.
+async fn work<B: Backend>(mut backend: B) {
+    let worker = WorkerContext::new("worker");
+    loop {
+        let _ = poll_fn(|cx| {
+            ready!(backend.poll_ready(cx, &worker))?;
+            backend.poll_next(cx, &worker)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn feed_one<H: Handle>(mut handle: H) {
+    handle.feed(Task::new(1)).await.unwrap();
+}
+
+/// Below one layer, it takes less than five seconds.
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// Starts to use one layer, and later another one. As in `prepares_during_a_flush`, each poll
+/// of a flush makes the store start again. Returns how long it takes to get room.
+async fn time_without_room<A, B>(layers: impl FnOnce(Store) -> (A, B)) -> Duration
+where
+    A: Future<Output = ()> + Send + 'static,
+    B: Future<Output = ()> + Send + 'static,
+{
+    let store = Store::new(100);
+    store.set(|state| {
+        state.buffer = vec![9];
+        state.shut = true;
+        state.prepares = Some(|| {
+            Box::pin(async {
+                for _ in 0..5 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        });
+    });
+    let (first, second) = layers(store.clone());
+    let started = Instant::now();
+    let first = tokio::spawn(first);
+    let second = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        second.await;
+    });
+    while store.get(|state| state.buffer.len()) == 1 && started.elapsed() < LIMIT {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let time = started.elapsed();
+    first.abort();
+    second.abort();
+    time
+}
+
+/// Each layer flushes the sink below it when it waits for room, and makes pauses, because the
+/// sink may start again with each flush. The pauses of one layer are enough, no matter when
+/// somebody started to use the others.
+#[tokio::test]
+async fn layers_do_not_cut_the_pauses_of_each_other_short() {
+    let tasks = || stream::iter(1..).map(Ok::<u32, Infallible>);
+    let times: [Duration; 8] = tokio::join!(
+        time_without_room(|store| {
+            let inner = shared!(store);
+            (feed_one(inner.clone()), feed_one(inner.shared()))
+        }),
+        time_without_room(|store| {
+            let inner = shared!(store);
+            (feed_one(inner.clone().shared()), feed_one(inner))
+        }),
+        time_without_room(|store| {
+            let inner = memory_sink(store);
+            let outer = Box::new(inner.clone()) as Boxed;
+            let outer = MemorySink::new(Arc::new(AsyncMutex::new(outer)));
+            (feed_one(inner), feed_one(outer))
+        }),
+        time_without_room(|store| {
+            let a = tasks().pipe_to(backend!(store)).shared();
+            (work(a.clone()), feed_one(a))
+        }),
+        time_without_room(|store| {
+            // The worker only waits for tasks of others.
+            let a = tasks().take(0).pipe_to(backend!(store)).shared();
+            (work(a.clone()), feed_one(a))
+        }),
+        time_without_room(|store| {
+            let inner = shared!(store);
+            (work(tasks().pipe_to(inner.clone())), feed_one(inner))
+        }),
+        time_without_room(|store| {
+            let inner = shared!(store);
+            (feed_one(inner.clone()), work(tasks().pipe_to(inner)))
+        }),
+        time_without_room(|store| {
+            let a = tasks().pipe_to(shared!(store)).shared();
+            (work(a.clone()), feed_one(a))
+        }),
+    )
+    .into();
+    assert!(times.iter().all(|time| *time < LIMIT), "{times:?}");
+}
+
+/// The flush for room of the outer layer also writes what a handle of it has sent, so the
+/// layer below does not leave that to others.
+#[tokio::test]
+async fn a_handle_that_makes_room_below_several_layers_gets_its_own_error() {
+    async fn fails<H: Handle>(store: Store, mut a: H) {
+        store.set(|state| {
+            state.bad = Some(1);
+            state.shut = true;
+        });
+        let mut b = a.clone();
+        feed_all(&mut a, [1]).await;
+        let waits = tokio::time::timeout(Duration::from_millis(300), a.feed(Task::new(2)));
+        assert!(waits.await.is_err(), "there is no room");
+        store.set(|state| state.shut = false);
+        soon(b.send(Task::new(3))).await.unwrap();
+        soon(a.flush()).await.unwrap_err();
+        assert_eq!(store.stored(), [3]);
+    }
+    let source = stream::pending::<Result<u32, Infallible>>;
+    let store = Store::new(1);
+    fails(store.clone(), source().pipe_to(backend!(store)).shared()).await;
+    let store = Store::new(1);
+    fails(store.clone(), source().pipe_to(shared!(store)).shared()).await;
+    let store = Store::new(1);
+    fails(store.clone(), shared!(store).shared()).await;
+}
+
+/// The layer below leaves the flush for room of the outer one to its own handle, which has
+/// not flushed the store yet. The outer layer does not take that for a flush of the store.
+#[tokio::test]
+async fn a_flush_on_request_reaches_the_store_below_several_layers() {
+    async fn flushes<H: Handle>(
+        store: Store,
+        mut inner: H,
+        mut outer: impl Sink<Task<u32>, Error: Debug> + Unpin,
+    ) {
+        store.set(|state| {
+            state.buffer = vec![9];
+            state.shut = true;
+        });
+        // The flush for room of the inner handle begins first.
+        let mut feed = inner.feed(Task::new(1));
+        assert!(poll_once(&mut feed).is_pending());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut ready = poll_fn(|cx| outer.poll_ready_unpin(cx));
+        for _ in 0..20 {
+            assert!(poll_once(&mut feed).is_pending());
+            assert!(poll_once(&mut ready).is_pending());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut flush = outer.flush();
+        for _ in 0..3 {
+            assert!(poll_once(&mut flush).is_pending(), "nothing is written");
+        }
+        // It wakes nobody.
+        store.0.lock().unwrap().shut = false;
+        assert!(matches!(poll_once(&mut flush), Poll::Ready(Ok(()))));
+        assert_eq!(store.stored(), [9]);
+    }
+    let source = stream::pending::<Result<u32, Infallible>>;
+    let store = Store::new(1);
+    let inner = shared!(store.clone());
+    flushes(store, inner.clone(), source().pipe_to(inner)).await;
+    let store = Store::new(1);
+    let inner = shared!(store.clone());
+    flushes(store, inner.clone(), inner.shared()).await;
+}
+
+/// The same with the flush of an idle worker.
+#[tokio::test]
+async fn a_worker_does_not_take_an_answer_of_the_layer_below_for_a_flush() {
+    let store = Store::new(1);
+    let mut inner = shared!(store.clone());
+    let ended = stream::empty::<Result<u32, Infallible>>();
+    let mut pipe = ended.pipe_to(inner.clone());
+    let worker = WorkerContext::new("worker");
+    let work = |pipe: &mut _| {
+        let cx = &mut Context::from_waker(noop_waker_ref());
+        assert!(Backend::poll_next(pipe, cx, &worker).is_pending());
+    };
+    work(&mut pipe);
+    store.set(|state| {
+        state.buffer = vec![9];
+        state.shut = true;
+    });
+    let mut feed = inner.feed(Task::new(1));
+    assert!(poll_once(&mut feed).is_pending());
+    assert!(poll_once(&mut poll_fn(|cx| pipe.poll_ready_unpin(cx))).is_pending());
+    let before = store.get(|state| state.flushes);
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        work(&mut pipe);
+    }
+    assert_eq!(store.get(|state| state.flushes), before);
+    let mut flush = pipe.flush();
+    for _ in 0..3 {
+        assert!(poll_once(&mut flush).is_pending(), "nothing is written");
+    }
+    // It wakes nobody.
+    store.0.lock().unwrap().shut = false;
+    assert!(matches!(poll_once(&mut flush), Poll::Ready(Ok(()))));
+    assert_eq!(store.stored(), [9]);
+}
+
+/// A worker of an idle pipe is woken first when the store gets room, and has no task for it. A
+/// flush would take the room back.
+#[tokio::test]
+async fn an_idle_pipe_leaves_the_room_it_has_found_to_others() {
+    async fn leaves_room<H: Handle, B: Backend + Unpin>(store: Store, mut a: H, mut pipe: B) {
+        let worker = WorkerContext::new("worker");
+        let mut work = || {
+            let cx = &mut Context::from_waker(noop_waker_ref());
+            assert!(pipe.poll_next(cx, &worker).is_pending());
+        };
+        store.set(|state| {
+            state.prepares = Some(|| Box::pin(tokio::time::sleep(Duration::from_millis(20))));
+        });
+        let mut feed = a.feed(Task::new(1));
+        for _ in 0..2 {
+            work();
+            assert!(poll_once(&mut feed).is_pending());
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let before = store.get(|state| state.flushes);
+        work();
+        assert!(matches!(poll_once(&mut feed), Poll::Ready(Ok(()))));
+        assert_eq!(store.get(|state| state.flushes), before);
+
+        // Whoever has given up does not use the room, which may belong to the pipe now.
+        soon(a.flush()).await.unwrap();
+        assert!(poll_once(&mut a.feed(Task::new(2))).is_pending());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let before = store.get(|state| state.flushes);
+        soon(async {
+            while store.get(|state| state.flushes) == before {
+                work();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+    }
+    let source = stream::pending::<Result<u32, Infallible>>;
+    let store = Store::new(100);
+    let inner = shared!(store.clone());
+    leaves_room(store, inner.clone(), source().pipe_to(inner)).await;
+    let store = Store::new(100);
+    let inner = shared!(store.clone());
+    leaves_room(store, inner.clone(), source().pipe_to(inner.shared())).await;
+    let store = Store::new(100);
+    let inner = shared!(store.clone());
+    let pipes = source().pipe_to(source().pipe_to(inner.clone()));
+    leaves_room(store, inner, pipes).await;
+    let store = Store::new(100);
+    let inner = memory_sink(store.clone());
+    let queue = MemoryStorage::new_with(inner.clone(), Box::pin(stream::pending()));
+    leaves_room(store, inner, source().pipe_to(queue)).await;
+}
+
+/// A `MemorySink` reserves room for whoever asks. The idle pipe on top asks through another
+/// pipe, whose worker may be busy or gone, and gives the room back with a flush.
+#[tokio::test]
+async fn an_idle_pipe_gives_back_the_room_it_has_found_below_another_pipe() {
+    let source = stream::pending::<Result<u32, Infallible>>;
+    let queue =
+        |sink: &MemorySink<u32>| MemoryStorage::new_with(sink.clone(), Box::pin(stream::pending()));
+    for has_worker in [false, true] {
+        let mut sink = memory_sink(Store::new(100));
+        let inner = source().pipe_to(queue(&sink).with_codec(Identity));
+        let inner = inner.shared();
+        let layer = inner.clone();
+        let layer = layer.sink_map_err(|e| MemoryStorageError::Other(e.to_string().into()));
+        let layer = MemorySink::new(Arc::new(AsyncMutex::new(Box::new(layer) as Boxed)));
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(work(source().pipe_to(queue(&layer))));
+        if has_worker {
+            workers.spawn(work(inner));
+        }
+        for task in 0..5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            soon(sink.send(Task::new(task))).await.unwrap();
+        }
+    }
+}
+
+/// The store said that it had room before a write failed. Those who wait for the next write do
+/// not let each other go first: nobody can use the room before the write ends.
+#[tokio::test]
+async fn handles_of_two_layers_wait_quietly_after_a_failed_write() {
+    let store = Store::new(100);
+    store.set(|state| {
+        state.write_time = Some(Duration::from_millis(2500));
+        state.down = true;
+    });
+    let mut a = shared!(store.clone());
+    let (mut inner, mut outer) = (a.clone(), a.clone().shared());
+    feed_all(&mut a, [1]).await;
+    poll_fn(|cx| a.poll_ready_unpin(cx)).await.unwrap();
+    soon(a.flush()).await.unwrap_err();
+
+    let polls = Cell::new(0);
+    let mut first = inner.send(Task::new(2));
+    let first = poll_fn(|cx| {
+        polls.set(polls.get() + 1);
+        first.poll_unpin(cx)
+    });
+    let mut second = outer.send(Task::new(3));
+    let second = poll_fn(|cx| {
+        polls.set(polls.get() + 1);
+        second.poll_unpin(cx)
+    });
+    let time = Duration::from_millis(2300);
+    let waits = join(first, second);
+    assert!(tokio::time::timeout(time, waits).await.is_err());
+    assert!(polls.get() < 100, "{} polls", polls.get());
+}
+
+/// The store gets room while the flush for it goes on, and nobody has a task for it.
+#[tokio::test]
+async fn idle_pipes_rest_while_a_flush_for_room_goes_on() {
+    let store = Store::new(1);
+    store.set(|state| {
+        state.buffer = vec![9];
+        state.shut = true;
+    });
+    let source = stream::pending::<Result<u32, Infallible>>;
+    let inner = source().pipe_to(backend!(store.clone()));
+    let mut pipe = source().pipe_to(inner).shared();
+    let worker = WorkerContext::new("worker");
+    let mut polls = 0;
+    let works = poll_fn(|cx| {
+        polls += 1;
+        assert!(polls < 1_000, "it does not rest");
+        let _ = pipe.poll_ready(cx, &worker);
+        pipe.poll_next(cx, &worker).map(drop)
+    });
+    let gets_room = async {
+        // This is in a pause.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        store.set(|state| state.room = 2);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    tokio::select! {
+        () = works => panic!("there is no task"),
+        () = gets_room => {}
+    }
+}
+
+/// The worker of the lower pipe waits for the end of a write. That the store has room for more
+/// tasks, as the upper pipe hears each time it asks, is nothing new for it.
+#[tokio::test]
+async fn pipes_rest_during_a_write() {
+    async fn rests<B: Backend>(store: Store, pipe: impl FnOnce(Source) -> B) {
+        store.set(|state| state.write_time = Some(Duration::from_millis(500)));
+        let task = stream::once(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(1)
+        });
+        let mut pipe = pipe(Box::pin(task.chain(stream::pending())));
+        let worker = WorkerContext::new("worker");
+        let mut polls = 0;
+        let works = poll_fn(|cx| {
+            polls += 1;
+            assert!(polls < 1_000, "it does not rest");
+            let _ = pipe.poll_ready(cx, &worker);
+            pipe.poll_next(cx, &worker).map(drop)
+        });
+        // Each time also wakes the worker, as the end of a job does.
+        let is_written = async {
+            while store.stored().is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        soon(async {
+            tokio::select! {
+                () = works => panic!("there is no task"),
+                () = is_written => {}
+            }
+        })
+        .await;
+    }
+    let ended = stream::empty::<Result<u32, Infallible>>;
+    let store = Store::new(100);
+    let inner = ended().pipe_to(backend!(store.clone()));
+    rests(store, |source| PipeExt::pipe_to(source, inner)).await;
+    let store = Store::new(100);
+    let inner = ended().pipe_to(shared!(store.clone())).shared();
+    rests(store, |source| PipeExt::pipe_to(source, inner).shared()).await;
 }
 
 /// The pipe asks for room before it knows whether its source has a task.
