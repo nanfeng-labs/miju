@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): limit the tasks a pipe moves and keep its results apart ([#210](https://github.com/nanfeng-labs/miju/pull/210))
 - fix(core): give each handle of a shared sink its own write result ([#209](https://github.com/nanfeng-labs/miju/pull/209))
 - fix(core): contain destructor panics of futures dropped together ([#208](https://github.com/nanfeng-labs/miju/pull/208))
 - fix(core): wake every clone of a combined poll strategy ([#207](https://github.com/nanfeng-labs/miju/pull/207))
@@ -76,6 +77,32 @@ a task that was fed but not flushed:
 
 Handles write one after the other. With many producers, one flush for several
 tasks, as in `send_all` or `push_bulk`, is faster than one flush for each.
+
+**Upgrading: a pipe holds up its source.** At most 1,024 of the tasks that a
+`Pipe` moved now wait in memory. The others stay in the source, so a bounded
+channel in front of a pipe holds up its senders. `Pipe::max_waiting` changes the
+limit. Check these cases:
+
+- **A job must not wait for room in the channel in front of its own pipe**, for
+  example to send follow-up work. When all running jobs wait, the pipe stops for
+  good. Send such tasks to the destination instead. A higher limit also helps,
+  unless others fill the channel.
+- One write to a database holds at most 1,024 tasks. Raise the limit for a pipe
+  that loads many tasks into a slow database.
+- If the destination keeps more than 1,024 scheduled tasks in memory, urgent ones
+  still in the source can wait behind them. A higher limit avoids that.
+
+**Upgrading: producers beside a pipe.** The worker of a `Pipe` and the producers
+that send through the same pipe now each get the result of their own tasks. Check
+these cases:
+
+- A producer that feeds a task and never flushes no longer stops the worker if the
+  write fails. It gets the error the next time it uses its handle, so flush after
+  the last task.
+- Waiting for readiness can return the error of tasks sent before, not only a
+  flush.
+- `start_send` without a successful `poll_ready` can be refused, for example while
+  the sink holds tasks of the source.
 
 ## [0.3.0](https://github.com/nanfeng-labs/miju/releases/tag/v0.3.0)
 

@@ -142,6 +142,7 @@ use crate::{
         runs::Run,
         status::{AtomicStatus, Status},
         task_id::TaskId,
+        waiting::{Place, Waiting},
     },
 };
 
@@ -158,6 +159,7 @@ pub mod runs;
 pub mod status;
 pub mod task_fn;
 pub mod task_id;
+pub(crate) mod waiting;
 
 /// Represents a task which will be executed
 /// Should be considered a single unit of work
@@ -215,6 +217,10 @@ pub struct ExecutionContext {
 
     /// A list of all runs for this task
     runs: Vec<Run>,
+
+    /// The task's place among the waiting ones of the pipe that moved it
+    #[cfg_attr(feature = "serde", serde(skip))]
+    place: Option<Place>,
 }
 
 impl ExecutionContext {
@@ -348,6 +354,20 @@ impl<Args> Task<Args> {
     pub fn ctx(&self) -> &Arc<ExecutionContext> {
         &self.ctx
     }
+
+    /// Gives the task a place among the waiting ones of a pipe. It leaves the place
+    /// that an earlier pipe gave it.
+    pub(crate) fn wait_in(&mut self, waiting: &Arc<Waiting>) {
+        self.stop_waiting();
+        Arc::make_mut(&mut self.ctx).place = Some(waiting.enter());
+    }
+
+    /// Leaves the place that a pipe gave the task.
+    pub(crate) fn stop_waiting(&self) {
+        if let Some(place) = &self.ctx.place {
+            place.leave();
+        }
+    }
 }
 
 impl Default for ExecutionContext {
@@ -367,6 +387,7 @@ impl Default for ExecutionContext {
             priority: None,
             queue: None,
             runs: Vec::new(),
+            place: None,
         }
     }
 }
@@ -409,6 +430,7 @@ impl Clone for ExecutionContext {
             max_attempts: self.max_attempts,
             priority: self.priority,
             queue: self.queue.clone(),
+            place: self.place.clone(),
         }
     }
 }
@@ -491,6 +513,7 @@ impl<Args> Task<Args> {
                 priority: ctx.priority,
                 queue: ctx.queue,
                 runs: ctx.runs,
+                place: ctx.place,
             }),
         }
     }
