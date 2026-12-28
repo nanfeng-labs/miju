@@ -157,6 +157,18 @@ criteria = "safe-to-deploy"
 delta = "0.3.1 -> 0.4.2"
 notes = "Reviewed the checksum-verified crates.io package delta. Adds a Java-compatible encoder and decoder in safe Rust, without length-driven preallocation; metrics-util does not call them. Store bins accept weighted counts, and merging now sums the collapsed bins of the sketch being merged rather than its own. Dependencies are unchanged, with no unsafe code or I/O."
 
+[[audits.thiserror]]
+who = "Codex (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "2.0.21 -> 2.0.24"
+notes = "Reviewed the checksum-verified crates.io delta. The facade pins thiserror-impl 2.0.24. The build script, compiler probe and runtime code are identical. The test suite raises the minimum version of trybuild."
+
+[[audits.thiserror-impl]]
+who = "Codex (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "2.0.21 -> 2.0.24"
+notes = "Reviewed the checksum-verified crates.io delta. The derive parser accepts field shorthand after a colon in struct literals. Format bound inference trims whitespace and leaves malformed references to rustc. The macro dependencies and Rust 1.77 minimum are identical."
+
 [[audits.url]]
 who = "Codex (AI-assisted review)"
 criteria = "safe-to-deploy"
