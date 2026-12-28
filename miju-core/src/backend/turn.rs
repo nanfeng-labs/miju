@@ -8,12 +8,13 @@
 use std::{
     collections::HashMap,
     error::Error,
+    panic::{RefUnwindSafe, UnwindSafe},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_sink::Sink;
@@ -25,9 +26,15 @@ use futures_util::{
 
 use crate::error::BoxDynError;
 
+/// How long a side lets the other one go first at least, which may be idle.
+const GRACE: Duration = Duration::from_millis(1);
+
+/// Producers wait for a late worker for one part of so many of the time in which they write.
+pub(super) const WRITES_PER_WAIT: u32 = 4;
+
 /// How long a sink without room may take to get some before somebody flushes it. Many
 /// sinks are only not ready for a moment, and a flush would cut the batch in two.
-const PATIENCE: Duration = Duration::from_millis(100);
+pub(super) const PATIENCE: Duration = Duration::from_millis(100);
 
 /// The same if the last flush has written everything. Another one can only help if
 /// tasks reach the sink in a way that nobody here knows of, and may make the sink start
@@ -66,6 +73,13 @@ impl Operation {
     }
 }
 
+/// When a sink or backend that had nothing to do has woken somebody. The next poll may be
+/// much later, for example because the worker has no capacity.
+#[derive(Debug, Default)]
+pub(super) struct IdleEnd {
+    pub(super) at: OnceLock<Instant>,
+}
+
 /// Passes the wake-ups of one sink or backend, which may keep a single waker, on
 /// to every handle that waits for it.
 #[derive(Debug, Default)]
@@ -76,8 +90,14 @@ pub(super) struct WakeRelay {
     // relay active is then ordered before the last unlock's own check, which sees
     // it; a plain store could still be on its way when that check runs.
     pub(super) notified: AtomicBool,
+    /// The same if the backend has been asked for a task since, and has none.
+    has_no_task: AtomicBool,
     // The same for a sink that changed hands, which concerns only its users.
     released: AtomicBool,
+    /// The sink or backend has woken somebody since [`Self::take_event`].
+    event: AtomicBool,
+    /// Gets the time of the next wake-up.
+    idle_end: Mutex<Option<Arc<IdleEnd>>>,
 }
 
 #[derive(Debug, Default)]
@@ -90,6 +110,87 @@ struct Waiting {
     // handle that sends in a loop does not keep the others out.
     line: HashMap<usize, u64>,
     last: u64,
+    worker: WorkerWait,
+}
+
+/// Producers that write all the time wait for the worker for a moment after each write. It
+/// may always need longer to come, for example because its jobs block the thread, or it may
+/// have no capacity, so that waiting is in vain. Therefore they wait longer only now and
+/// then, for one part of the time in which they wrote.
+///
+/// If the worker comes only after that, they wait twice as long the next time. A producer
+/// should not wait for the whole time of a long job, so from a second on, each time adds only
+/// a part of a second. That still ends, so a worker gets its turn however late it is.
+///
+/// Until it comes, they wait again and again, but each time half as long. The first wait is
+/// for a worker that takes a while after each wake-up. The others are for one that comes at
+/// some time, for example when a job ends, and leaves with the next job.
+#[derive(Debug, Default)]
+struct WorkerWait {
+    /// Zero at first.
+    length: Duration,
+    /// The length of the next long wait.
+    next: Duration,
+    /// How long the writes took since the last one.
+    written: Duration,
+    /// It was in vain, and the worker has not polled the pipe since.
+    was_in_vain: bool,
+    /// The same, but it has.
+    is_late: bool,
+    /// How often it was late since its last turn.
+    missed: u32,
+    /// Its place in the line, from which a producer has taken it.
+    place: Option<(usize, u64)>,
+}
+
+impl WorkerWait {
+    fn next(&self) -> Duration {
+        self.next.max(GRACE * 2)
+    }
+
+    fn is_long(&self) -> bool {
+        self.written >= self.next() * WRITES_PER_WAIT
+    }
+
+    fn note_poll(&mut self) {
+        self.is_late |= std::mem::take(&mut self.was_in_vain);
+    }
+
+    /// The worker has not got its turn with its last poll.
+    fn note_late(&mut self) {
+        if std::mem::take(&mut self.is_late) {
+            self.missed = self.missed.saturating_add(1);
+            let most = Duration::from_secs(1) + Duration::from_secs(1) / 16 * self.missed;
+            self.length = most.min(self.length.max(GRACE * 2) * 2);
+            self.next = self.length;
+        }
+    }
+
+    fn note_worker(&mut self, came: bool) {
+        let was_long = self.is_long();
+        if came {
+            self.length = self.length * 7 / 8;
+            self.next = self.length;
+            (self.was_in_vain, self.is_late, self.missed) = (false, false, 0);
+        } else if was_long {
+            self.next = self.next() / 2;
+            self.was_in_vain = true;
+        }
+        if was_long {
+            self.written = Duration::ZERO;
+        }
+    }
+}
+
+impl Waiting {
+    /// Gives the worker its place in the line back, for a long wait. Otherwise it waits
+    /// behind a producer that has gone first and had to start again. A sink may take about
+    /// as long to get ready as the worker to come, and nobody would ever send.
+    fn recall_worker(&mut self) {
+        if let Some((worker, place)) = self.worker.place.take() {
+            self.line.insert(worker, place);
+        }
+    }
 }
 
 impl WakeRelay {
@@ -103,6 +204,9 @@ impl WakeRelay {
         let waker = cx.waker().clone();
         let replaced = {
             let mut waiting = lock(&self.waiting);
+            if key.1 == Operation::BackendNext {
+                waiting.worker.note_poll();
+            }
             if key.1.uses_sink() {
                 waiting.sink.insert(key, waker)
             } else {
@@ -118,7 +222,8 @@ impl WakeRelay {
             return;
         }
         let all = self.notified.swap(false, Ordering::AcqRel);
-        if !self.released.swap(false, Ordering::AcqRel) && !all {
+        let has_no_task = self.has_no_task.swap(false, Ordering::AcqRel);
+        if !self.released.swap(false, Ordering::AcqRel) && !all && !has_no_task {
             return;
         }
         let (sink, backend) = {
@@ -134,11 +239,17 @@ impl WakeRelay {
                 .map(|((handle, _), waker)| (line.get(&handle).copied(), waker))
                 .collect();
             sink.sort_by_key(|(place, _)| place.unwrap_or(u64::MAX));
-            let backend: Vec<_> = if all {
-                backend.drain().map(|(_, waker)| waker).collect()
-            } else {
-                Vec::new()
-            };
+            let mut woken = Vec::new();
+            if all || has_no_task {
+                backend.retain(|(_, operation), waker| {
+                    let stays = !all && *operation != Operation::BackendClose;
+                    if !stays {
+                        woken.push(waker.clone());
+                    }
+                    stays
+                });
+            }
+            let backend = woken;
             (sink, backend)
         };
         let sink = sink.into_iter().map(|(_, waker)| waker);
@@ -147,25 +258,116 @@ impl WakeRelay {
         }
     }
 
-    fn wait_in_line(&self, handle: &mut Handle) {
-        handle.gives_way = false;
-        if !std::mem::replace(&mut handle.in_line, true) {
-            let mut waiting = lock(&self.waiting);
+    /// Call this before the backend is asked for a task, and [`Self::note_answer`] after it.
+    /// A sink may wake whoever waits with every flush. If each poll begins with a flush, a
+    /// worker that is woken for it never rests.
+    pub(super) fn ask_backend(&self) {
+        if self.notified.swap(false, Ordering::AcqRel) {
+            self.has_no_task.swap(true, Ordering::AcqRel);
+        }
+    }
+
+    /// Others may find more if there `is_task`.
+    pub(super) fn note_answer(&self, is_task: bool) {
+        if is_task && self.has_no_task.swap(false, Ordering::AcqRel) {
+            self.notified.swap(true, Ordering::AcqRel);
+        }
+    }
+
+    /// Wakes everybody once the sink is unlocked, though the backend has not asked for it.
+    pub(super) fn wake_all(&self) {
+        self.notified.swap(true, Ordering::AcqRel);
+    }
+
+    pub(super) fn has_event(&self) -> bool {
+        self.event.load(Ordering::Acquire)
+    }
+
+    pub(super) fn take_event(&self) -> bool {
+        self.event.swap(false, Ordering::AcqRel)
+    }
+
+    /// Notes in `end` when the sink or backend next wakes somebody.
+    pub(super) fn note_next_wake_up(&self, end: Arc<IdleEnd>) {
+        *lock(&self.idle_end) = Some(end);
+    }
+
+    pub(super) fn wait_in_line(&self, handle: &mut Handle) {
+        handle.in_line = true;
+        handle.waits = true;
+        let mut waiting = lock(&self.waiting);
+        if !waiting.line.contains_key(&handle.id) {
             waiting.last += 1;
             let place = waiting.last;
             waiting.line.insert(handle.id, place);
         }
     }
 
-    fn leave_line(&self, handle: &mut Handle) {
+    pub(super) fn leave_line(&self, handle: &mut Handle) {
+        handle.waits = false;
+        handle.grace = None;
         if std::mem::take(&mut handle.in_line) {
-            lock(&self.waiting).line.remove(&handle.id);
+            let mut waiting = lock(&self.waiting);
+            waiting.line.remove(&handle.id);
+            if handle.is_worker {
+                waiting.worker.place = None;
+                waiting.worker.note_worker(true);
+            }
         }
     }
 
-    fn others_in_line(&self, handle: &Handle) -> bool {
+    /// `handle` does not wait for the sink any more, but for something else.
+    pub(super) fn stop_waiting(&self, handle: &mut Handle, operation: Operation) {
+        self.leave_line(handle);
+        let waker = lock(&self.waiting).sink.remove(&(handle.id, operation));
+        drop(waker);
+    }
+
+    pub(super) fn others_in_line(&self, handle: &Handle) -> bool {
         let waiting = lock(&self.waiting);
         waiting.line.keys().any(|other| *other != handle.id)
+    }
+
+    pub(super) fn others_wait_longer(&self, handle: &Handle) -> bool {
+        let line = &lock(&self.waiting).line;
+        let place = line.get(&handle.id).copied().unwrap_or(u64::MAX);
+        line.values().any(|other| *other < place)
+    }
+
+    /// Notes how long a write of the producers took.
+    pub(super) fn note_write(&self, time: Duration) {
+        lock(&self.waiting).worker.written += time;
+    }
+
+    /// How long producers wait now for the worker that was woken.
+    pub(super) fn wait_for_worker(&self) -> Duration {
+        let mut waiting = lock(&self.waiting);
+        waiting.worker.note_late();
+        if waiting.worker.is_long() {
+            waiting.recall_worker();
+            waiting.worker.next()
+        } else {
+            GRACE
+        }
+    }
+
+    /// Notes whether the worker came in that time.
+    pub(super) fn note_worker(&self, came: bool) {
+        lock(&self.waiting).worker.note_worker(came);
+    }
+
+    /// Takes the others out of the line, until they wait for the sink again. The worker keeps
+    /// its place, for the next time that a producer waits for it for long.
+    pub(super) fn skip_others(&self, handle: &Handle) {
+        let mut waiting = lock(&self.waiting);
+        let place = waiting.line.remove(&handle.id);
+        if !handle.is_worker {
+            // There is one worker besides the producers, who have one handle.
+            let worker = waiting.line.drain().next();
+            waiting.worker.place = worker.or(waiting.worker.place);
+        }
+        waiting.line.clear();
+        waiting.line.extend(place.map(|place| (handle.id, place)));
     }
 
     fn forget(&self, handle: usize) {
@@ -175,9 +377,11 @@ impl WakeRelay {
                 sink,
                 backend,
                 line,
+                worker,
                 ..
             } = &mut *waiting;
             line.remove(&handle);
+            worker.place.take_if(|(id, _)| *id == handle);
             let keys = Operation::ALL.map(|operation| (handle, operation));
             keys.into_iter()
                 .filter_map(|key| sink.remove(&key).or_else(|| backend.remove(&key)))
@@ -189,6 +393,10 @@ impl WakeRelay {
 
 impl ArcWake for WakeRelay {
     fn wake_by_ref(arc_self: &Arc<Self>) {
+        arc_self.event.store(true, Ordering::Release);
+        if let Some(end) = lock(&arc_self.idle_end).take() {
+            end.at.get_or_init(Instant::now);
+        }
         arc_self.notified.swap(true, Ordering::AcqRel);
         arc_self.notify();
     }
@@ -298,15 +506,52 @@ pub(super) struct Handle {
     failed: bool,
     /// It waits for its turn.
     in_line: bool,
+    /// It waits for its turn or inside the sink, and [`Turns::wake`] has not woken it
+    /// since.
+    waits: bool,
     /// Others waited while it flushed. It lets them go first, once: they were
     /// woken, but this handle is running and would take the sink before them.
     gives_way: bool,
+    /// Any number of tasks use it, see [`Turns::side`].
+    is_side: bool,
+    /// It is the side of the worker, which comes back whenever it is woken.
+    is_worker: bool,
+    /// Whoever uses it decides when to flush, so a flush for room can cut a batch in two.
+    sends_batches: bool,
+    /// How long a side still lets the other one go first.
+    grace: Option<Delay>,
 }
 
+// The timer is only accessed through `&mut self`.
+impl UnwindSafe for Handle {}
+impl RefUnwindSafe for Handle {}
+
 impl Handle {
-    #[cfg(feature = "shared")]
     pub(super) fn id(&self) -> usize {
         self.id
+    }
+
+    /// It has found room, and leaves it to one that waits longer.
+    pub(super) fn leaves_room(&self) -> bool {
+        self.grace.is_some()
+    }
+
+    pub(super) fn sending_batches(self) -> Self {
+        Self {
+            sends_batches: true,
+            ..self
+        }
+    }
+
+    pub(super) fn of_worker(self) -> Self {
+        Self {
+            is_worker: true,
+            ..self
+        }
+    }
+
+    pub(super) fn sends_batches(&self) -> bool {
+        self.sends_batches
     }
 
     pub(super) fn is_due(&self) -> bool {
@@ -353,6 +598,8 @@ pub(super) enum Purpose {
     Send,
     Flush,
     Close,
+    /// It needs nothing, but completes the flush of whoever has tasks in the sink.
+    Assist,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -592,7 +839,24 @@ impl Turns {
             due: false,
             failed: false,
             in_line: false,
+            waits: false,
             gives_way: false,
+            is_side: false,
+            is_worker: false,
+            sends_batches: false,
+            grace: None,
+        }
+    }
+
+    /// A handle for one of two sides, each of which can be any number of tasks.
+    ///
+    /// Giving way once is not enough for a side: if one of its tasks does, the next
+    /// one takes the sink. It gives way until the other side had its turn, or for a
+    /// short time if that one does not come.
+    pub(super) fn side(&self) -> Handle {
+        Handle {
+            is_side: true,
+            ..self.handle()
         }
     }
 
@@ -609,12 +873,21 @@ impl Turns {
         poll: impl FnOnce(&mut Handle, &mut Context<'_>) -> Poll<T>,
     ) -> Poll<T> {
         let key = (handle.id, operation);
+        // Another task of the same side may wait for the same operation.
+        let others = handle.is_side && lock(&self.relay.waiting).sink.contains_key(&key);
         self.relay.register(key, cx);
         let waker = waker_ref(&self.wakers.sink);
         let result = poll(handle, &mut Context::from_waker(&waker));
         if result.is_ready() {
+            if others {
+                return result;
+            }
             let finished = lock(&self.relay.waiting).sink.remove(&key);
             drop(finished);
+        } else if operation != Operation::SinkClose {
+            // Closing is left out because a slow close beside an idle pipe in the same
+            // task would wake that task again and again.
+            handle.waits = true;
         }
         result
     }
@@ -636,6 +909,11 @@ impl Turns {
         lock(&self.state).may_send(handle, promised)
     }
 
+    /// Makes the owner complete its flush before it sends more.
+    pub(super) fn wait_for_owner(&self) {
+        lock(&self.state).awaited = true;
+    }
+
     /// Whether an owner has to get its result before `handle` can send.
     #[cfg(feature = "shared")]
     pub(super) fn is_taken(&self, handle: &Handle) -> bool {
@@ -643,18 +921,15 @@ impl Turns {
         matches!(state.owner, Owner::Handle(_)) && !state.may_send(handle, false)
     }
 
-    /// Completes the flushes that `handle` cannot share a result with. Returns
-    /// whether it still has to use the sink itself.
-    pub(super) fn poll_turn<T, S>(
+    /// Completes the flushes that `handle` cannot share a result with, using
+    /// `flush` to poll the sink. Returns whether it still has to use the sink itself.
+    pub(super) fn poll_turn<E: Error + Send + Sync + 'static>(
         &self,
         handle: &mut Handle,
         purpose: Purpose,
-        sink: &mut S,
+        mut flush: impl FnMut(&mut Context<'_>) -> Poll<Result<(), E>>,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<bool, S::Error>>
-    where
-        S: Sink<T, Error: Error + Send + Sync + 'static> + Unpin + ?Sized,
-    {
+    ) -> Poll<Result<bool, E>> {
         loop {
             let mut state = lock(&self.state);
             if purpose != Purpose::Close {
@@ -668,7 +943,9 @@ impl Turns {
                 // its way to the sink. Its sender wakes this handle.
                 Owner::Free if state.following.contains_key(&handle.id) => return Poll::Pending,
                 Owner::Free if purpose == Purpose::Send && handle.gives_way => {
-                    self.relay.wait_in_line(handle);
+                    drop(state);
+                    handle.gives_way = false;
+                    self.wait(handle);
                     self.release();
                     return Poll::Pending;
                 }
@@ -686,7 +963,7 @@ impl Turns {
                 Owner::Handle(_) | Owner::Dropped | Owner::Leftover | Owner::Room => {}
             }
             drop(state);
-            let Poll::Ready(result) = sink.poll_flush_unpin(cx) else {
+            let Poll::Ready(result) = flush(cx) else {
                 let mut state = lock(&self.state);
                 if owner == Owner::Room {
                     // The end of its time also ends this flush for the others.
@@ -695,9 +972,12 @@ impl Turns {
                         continue;
                     }
                 }
-                state.awaited = true;
                 drop(state);
-                self.relay.wait_in_line(handle);
+                if purpose != Purpose::Assist {
+                    lock(&self.state).awaited = true;
+                    handle.gives_way = false;
+                    self.wait(handle);
+                }
                 return Poll::Pending;
             };
             match owner {
@@ -728,6 +1008,39 @@ impl Turns {
                 }
             }
         }
+    }
+
+    /// Puts `handle` in the line for the sink or for room in it.
+    pub(super) fn wait(&self, handle: &mut Handle) {
+        self.relay.wait_in_line(handle);
+        handle.grace = None;
+    }
+
+    /// Lets those use the room in the sink first that wait longer than `handle`, unless
+    /// they do not come for a while.
+    pub(super) fn poll_give_way(&self, handle: &mut Handle) -> Poll<()> {
+        // A producer may have given up, but the worker comes back.
+        let length = if handle.is_worker {
+            GRACE
+        } else {
+            self.relay.wait_for_worker()
+        };
+        if self.relay.others_wait_longer(handle) {
+            self.relay.wait_in_line(handle);
+            let grace = handle.grace.get_or_insert_with(|| {
+                // The sink may have woken nobody.
+                self.release();
+                Delay::new(length)
+            });
+            let relay = waker_ref(&self.relay);
+            std::task::ready!(grace.poll_unpin(&mut Context::from_waker(&relay)));
+            if !handle.is_worker {
+                self.relay.note_worker(false);
+            }
+            self.relay.skip_others(handle);
+        }
+        handle.grace = None;
+        Poll::Ready(())
     }
 
     /// Waits until the sink has room for a task of `handle`, whose turn it is.
@@ -840,8 +1153,17 @@ impl Turns {
         self.finish(handle, result)
     }
 
+    /// Wakes a handle that waits, because the sink may have forgotten it when it was
+    /// polled for another one. Only once until it waits again, or two handles that
+    /// both have nothing to do could wake each other forever.
+    pub(super) fn wake(&self, handle: &mut Handle) {
+        if std::mem::take(&mut handle.waits) {
+            self.release();
+        }
+    }
+
     /// Tells the handles that wait for the sink, once it is unlocked.
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.relay.released.swap(true, Ordering::AcqRel);
     }
 
