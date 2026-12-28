@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): keep a busy task from starving others on a Shared backend ([#211](https://github.com/nanfeng-labs/miju/pull/211))
 - fix(core): limit the tasks a pipe moves and keep its results apart ([#210](https://github.com/nanfeng-labs/miju/pull/210))
 - fix(core): give each handle of a shared sink its own write result ([#209](https://github.com/nanfeng-labs/miju/pull/209))
 - fix(core): contain destructor panics of futures dropped together ([#208](https://github.com/nanfeng-labs/miju/pull/208))

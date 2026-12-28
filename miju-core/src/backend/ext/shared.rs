@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,9 +15,56 @@ use futures_sink::Sink;
 use futures_util::lock::{Mutex, MutexGuard};
 use futures_util::task::waker_ref;
 use futures_util::{SinkExt, StreamExt};
+use tokio::runtime::{self, RuntimeFlavor};
 
 /// How many tasks a handle keeps while the sink holds another handle's tasks.
 const BATCH_LIMIT: usize = 1024;
+
+/// How often a thread unlocks shared backends before it frees the task it woke last.
+const UNLOCKS: usize = 1024;
+
+thread_local! {
+    static UNLOCKED: Cell<usize> = const { Cell::new(0) };
+    /// Has a second owner while an empty task waits for an idle thread.
+    static EMPTY_TASK: Arc<()> = Arc::new(());
+}
+
+/// Every 1,024th time, lets other threads run the task that this thread woke last.
+///
+/// Tokio keeps that task in a slot of this thread, where no other thread can take it, and
+/// runs it when the current task returns `Pending`. A task that always finds the backend
+/// ready never does. Spawning another task moves the one in the slot to this thread's
+/// queue, from which idle threads take tasks.
+///
+/// This spawns two. The second always finds one in the slot, and only a task that goes to
+/// the queue wakes an idle thread. Without that, nobody might wait for timers and sockets
+/// any more, because this thread did so before.
+///
+/// It cannot free tasks that yielded on this thread, because Tokio keeps those in a list
+/// that it looks at only between two tasks.
+fn free_woken_task() {
+    let unlocked = UNLOCKED.try_with(|unlocked| {
+        unlocked.set((unlocked.get() + 1) % UNLOCKS);
+        unlocked.get()
+    });
+    if unlocked != Ok(0) {
+        return;
+    }
+    let Ok(runtime) = runtime::Handle::try_current() else {
+        return;
+    };
+    if runtime.runtime_flavor() != RuntimeFlavor::MultiThread {
+        return;
+    }
+    let _ = EMPTY_TASK.try_with(|waiting| {
+        // Otherwise no thread has been idle since the last time.
+        if Arc::strong_count(waiting) == 1 {
+            let waiting = waiting.clone();
+            runtime.spawn(async move { drop(waiting) });
+            runtime.spawn(async {});
+        }
+    });
+}
 
 #[derive(Debug)]
 struct Inner<B> {
@@ -65,6 +113,7 @@ impl<B> Drop for NotifyOnUnlock<'_, B> {
         self.0.turns.relay.active.fetch_sub(1, Ordering::AcqRel);
         self.0.wake_all();
         self.0.turns.relay.notify();
+        free_woken_task();
     }
 }
 
@@ -109,6 +158,25 @@ impl<B> Drop for NotifyOnUnlock<'_, B> {
 /// Asynchronous operations such as [`FetchById::fetch_by_id`] also wake the
 /// registered handles when they end, because the backend may have kept the
 /// caller's waker instead of the relay's.
+///
+/// A task that never waits, such as a worker with many tasks to handle, can keep others
+/// that use the backend from running. On a multi-thread Tokio runtime, each time a thread
+/// has used shared backends 1,024 times, an idle thread can therefore take the task that
+/// this thread woke last. The others still have to wait until the busy task waits
+///
+/// - if no thread is idle, or the runtime or a [`LocalSet`](tokio::task::LocalSet) has
+///   only one;
+/// - if they yielded, by [`yield_now`](tokio::task::yield_now) or because Tokio made them,
+///   for example after 128 messages from a channel that was never empty, and their thread
+///   then runs the busy task.
+///
+/// Neither happens if every such task has a multi-thread runtime of its own. It needs a
+/// second thread if a worker spawns its jobs there.
+///
+/// If the backend works for about 20 microseconds or more inside each poll, it is hardly
+/// ever unused, and the others can wait for seconds or as long as the busy task does not
+/// wait. Do such work outside of the poll, for example in
+/// [`spawn_blocking`](tokio::task::spawn_blocking).
 ///
 /// Calling [`BackendConfig::config`] panics. Middleware construction waits for
 /// the backend lock. On a single-threaded runtime, that wait cannot finish while
