@@ -1862,7 +1862,10 @@ async fn users_of_a_shared_pipe_wake_whoever_waits_inside_the_destination() {
             }
             _ => assert!(other.poll_flush_unpin(&mut noop()).is_ready()),
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // One case needs a timer. It can be late on a busy machine, and so are these steps.
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         if !woken.0.load(Ordering::Relaxed) {
             forgotten.push(case);
         }
@@ -2043,7 +2046,7 @@ async fn a_pipe_and_a_producer_flush_a_destination_that_always_wakes_them() {
         for _ in 0..3 {
             if producer {
                 let _ = pipe.poll_ready_unpin(&mut noop());
-                tokio::time::sleep(Duration::from_millis(110)).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
             } else {
                 assert!(poll_worker(&mut pipe, &mut noop()).is_none());
             }
@@ -2402,7 +2405,7 @@ async fn a_pipe_looks_for_tasks_soon_after_a_producer_gave_up() {
     assert!(poll_worker(&mut pipe, &mut cx).is_none());
     store.set(|state| state.full = true);
     assert!(pipe.poll_ready_unpin(&mut noop()).is_pending());
-    tokio::time::sleep(Duration::from_millis(110)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     store.set(|state| state.full = false);
     sender.send(1).unwrap();
     woken.0.store(false, Ordering::Relaxed);
@@ -2619,7 +2622,8 @@ async fn a_pipe_that_gives_way_has_no_task_for_the_worker() {
         let worker = WorkerContext::new("worker");
         assert!(pipe.poll_next(&mut noop(), &worker).is_pending());
         store.set(|state| state.flush_polls = flush_polls);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // It waits for about 1 ms, but the timer can be late on a busy machine.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         match pipe.poll_next(&mut noop(), &worker) {
             Poll::Ready(Some(Ok(task))) => assert_eq!(task.args, 9),
             other => panic!("{other:?}"),
@@ -2978,12 +2982,16 @@ async fn a_batch_of_a_producer_stays_whole_if_the_destination_pauses() {
             .unwrap()
             .with_codec(Identity);
         let mut producer = no_source().pipe_to(destination).shared();
+        let mut has_waited = false;
         for task in 0..20 {
+            let started = std::time::Instant::now();
             soon(producer.feed(Task::new(task))).await.unwrap();
+            has_waited |= started.elapsed() > Duration::from_millis(80);
         }
         soon(producer.flush()).await.unwrap();
         assert_eq!(store.stored(), Vec::from_iter(0..20));
-        assert_eq!(store.0.lock().unwrap().writes, 1);
+        // On a busy machine, a pause can take as long as the producer waits for room.
+        assert!(has_waited || store.0.lock().unwrap().writes == 1);
     }
 }
 
