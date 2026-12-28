@@ -1873,6 +1873,46 @@ async fn users_of_a_shared_pipe_wake_whoever_waits_inside_the_destination() {
     assert_eq!(forgotten, [""; 0]);
 }
 
+/// The destination has room when a producer asks, which then sends nothing or leaves the
+/// room to the pipe. It owes the pipe no wake-up after that, and no timer goes on.
+#[tokio::test]
+async fn a_pipe_learns_of_room_that_a_producer_does_not_use() {
+    for producer_first in [true, false] {
+        let store = Store::default();
+        store.set(|state| state.full = true);
+        let mut pipe = source_of([1]).pipe_to(backend!(store.clone()));
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+        if producer_first {
+            assert!(pipe.poll_ready_unpin(&mut noop()).is_pending());
+        }
+        loop {
+            assert!(poll_worker(&mut pipe, &mut cx).is_none());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if !woken.0.swap(false, Ordering::Relaxed) {
+                break;
+            }
+        }
+
+        // This wakes nobody.
+        store.0.lock().unwrap().full = false;
+        let answer = pipe.poll_ready_unpin(&mut noop());
+        assert_eq!(answer.is_ready(), producer_first);
+        assert!(woken.0.load(Ordering::Relaxed), "{producer_first}");
+        soon(async {
+            while store.stored().is_empty() {
+                while !woken.0.swap(false, Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                assert!(poll_worker(&mut pipe, &mut cx).is_none());
+            }
+        })
+        .await;
+        assert_eq!(store.stored(), [1]);
+    }
+}
+
 /// Nothing but the flush of the pipe changes this destination, so nobody else
 /// wakes the worker.
 #[tokio::test]
