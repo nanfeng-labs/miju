@@ -136,6 +136,9 @@ where
     }
 
     fn call(&mut self, mut task: Task<Args>) -> Self::Future {
+        // This is the outermost service of every worker, so the worker has just taken the
+        // task. The layers further in may keep it for long.
+        task.stop_waiting();
         task.inject_data(self.value.clone());
         self.inner.call(task)
     }

@@ -82,6 +82,13 @@ struct State {
     needs_flush: bool,
     /// The next flush takes so many more polls.
     flush_polls: usize,
+    /// The same, but each one of them only after this time.
+    flush_time: Option<Duration>,
+    flush_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Flushes stay pending. It then wakes only whoever polled it last, also for room.
+    flushes_wait: bool,
+    /// Or for a task to work on.
+    fetches: bool,
     /// So many flushes wake whoever waits and do nothing else.
     skips_flushes: usize,
     /// Every flush wakes the last one who found no room, whom it never forgets.
@@ -105,14 +112,33 @@ struct State {
     steps: usize,
     /// It holds so many tasks until a worker takes them, see `queue`.
     room: Option<usize>,
+    /// It buffers so many tasks, besides those of the write that runs.
+    buffers: Option<usize>,
+    /// It has lost its connection. It connects again by itself when it is asked for room,
+    /// which takes this long. Until then a write fails.
+    connects: Option<Duration>,
+    connecting: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Each write that fails starts that again.
+    restarts: bool,
     close_fails: bool,
     closed: bool,
     /// Every write takes this long.
     delay: Option<Duration>,
+    /// Once so many writes have succeeded, others send this task to it directly.
+    sent_by_others: Option<(usize, u32)>,
     timer: Option<Pin<Box<tokio::time::Sleep>>>,
     /// Writes fail and stay pending at random.
     random: Option<Random>,
     waker: Option<Waker>,
+}
+
+#[derive(Default)]
+struct Notify(tokio::sync::Notify);
+
+impl futures_util::task::ArcWake for Notify {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        arc_self.0.notify_one();
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -189,11 +215,21 @@ impl Store {
             }
             let mut batch = state.writing.take().unwrap();
             state.writes += 1;
+            if state.restarts {
+                state.connecting = None;
+            }
             let failed = std::mem::take(&mut state.fail_next)
                 || state.down
+                || state.connects.is_some()
                 || state.bad.is_some_and(|bad| batch.contains(&bad));
             if !failed {
                 state.stored.append(&mut batch);
+                let writes = state.writes;
+                if let Some((_, task)) = state.sent_by_others.take_if(|(at, _)| writes >= *at) {
+                    state.buffer.push(task);
+                    // The flush began before that.
+                    return Poll::Ready(Ok(()));
+                }
                 continue;
             }
             if state.keeps_failed {
@@ -226,6 +262,20 @@ impl Sink<Task<u32>> for Store {
             if std::mem::take(&mut state.not_ready) {
                 state.waker = None;
                 return Poll::Ready(error("not ready"));
+            }
+            if let Some(time) = state.connects {
+                let timer = state
+                    .connecting
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(time)));
+                std::task::ready!(timer.as_mut().poll(cx));
+                (state.connects, state.connecting) = (None, None);
+            }
+            if state
+                .buffers
+                .is_some_and(|limit| state.buffer.len() >= limit)
+            {
+                state.waker = Some(cx.waker().clone());
+                return Poll::Pending;
             }
             let held = state.buffer.len() + state.writing.as_ref().map_or(0, Vec::len);
             let queued = held + state.stored.len();
@@ -277,6 +327,23 @@ impl Sink<Task<u32>> for Store {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         {
             let mut state = self.0.lock().unwrap();
+            if state.undoes_steps {
+                state.steps = 0;
+                state.step_timer = None;
+                state.steps_done = 0;
+            }
+            if state.flushes_wait {
+                state.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            while let Some(time) = state.flush_time.filter(|_| state.flush_polls > 0) {
+                let timer = state
+                    .flush_timer
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(time)));
+                std::task::ready!(timer.as_mut().poll(cx));
+                state.flush_timer = None;
+                state.flush_polls -= 1;
+            }
             if state.flush_polls > 0 {
                 state.flush_polls -= 1;
                 cx.waker().wake_by_ref();
@@ -299,7 +366,7 @@ impl Sink<Task<u32>> for Store {
                 }
             }
             state.needs_flush = false;
-            if state.steps == 2 || state.undoes_steps {
+            if state.steps == 2 {
                 state.steps = 0;
                 state.step_timer = None;
                 state.steps_done = 0;
@@ -339,7 +406,16 @@ macro_rules! backend {
     ($store:expr) => {
         BackendBuilder::new()
             .database($store)
-            .fetcher(|_, _, _| stream::pending::<Result<Option<Task<u32>>, MemoryStorageError>>())
+            .fetcher(|store: &mut Store, _, _| {
+                let store = store.clone();
+                stream::poll_fn(move |cx| {
+                    let mut state = store.0.lock().unwrap();
+                    if state.fetches {
+                        state.waker = Some(cx.waker().clone());
+                    }
+                    Poll::<Option<Result<Option<Task<u32>>, MemoryStorageError>>>::Pending
+                })
+            })
             .sink(|store: &mut Store, _| store.clone())
             .build()
             .unwrap()
@@ -1077,6 +1153,34 @@ fn source_of<const N: usize>(
     tasks: [u32; N],
 ) -> impl Stream<Item = Result<u32, std::io::Error>> + Send + Unpin + 'static {
     stream::iter(tasks).map(Ok).chain(stream::pending())
+}
+
+/// Asks for readiness as a producer does. If the destination has no room, a pipe gives it
+/// a moment to get some before it flushes it.
+async fn ask_for_room<S: Sink<Task<u32>> + Unpin>(sink: &mut S) -> Poll<Result<(), S::Error>> {
+    ask_for_room_with(&Arc::default(), sink).await
+}
+
+async fn ask_for_room_with<S: Sink<Task<u32>> + Unpin>(
+    woken: &Arc<Woken>,
+    sink: &mut S,
+) -> Poll<Result<(), S::Error>> {
+    let waker = Waker::from(woken.clone());
+    let mut cx = Context::from_waker(&waker);
+    let started = Instant::now();
+    loop {
+        let has_waited = started.elapsed() >= Duration::from_millis(100);
+        let answer = sink.poll_ready_unpin(&mut cx);
+        if answer.is_ready() || has_waited {
+            return answer;
+        }
+        soon(async {
+            while !woken.0.swap(false, Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+    }
 }
 
 /// Polls as a worker does and returns the error it would stop with.
@@ -1939,6 +2043,7 @@ async fn a_pipe_and_a_producer_flush_a_destination_that_always_wakes_them() {
         for _ in 0..3 {
             if producer {
                 let _ = pipe.poll_ready_unpin(&mut noop());
+                tokio::time::sleep(Duration::from_millis(110)).await;
             } else {
                 assert!(poll_worker(&mut pipe, &mut noop()).is_none());
             }
@@ -1966,7 +2071,7 @@ async fn making_room_settles_the_failed_tasks_of_a_producer() {
             store.0.lock().unwrap().down = true;
             pipe.flush().await.unwrap();
         } else {
-            assert!(pipe.poll_ready_unpin(&mut noop()).is_pending());
+            assert!(ask_for_room(&mut pipe).await.is_pending());
         }
         assert_eq!(store.stored(), [1]);
 
@@ -2117,7 +2222,7 @@ async fn whoever_waited_long_for_room_does_not_wait_much_longer() {
     });
     let mut pipe = no_source().pipe_to(backend!(store.clone()));
     let ready = poll_fn(|cx| pipe.poll_ready_unpin(cx));
-    let waited = tokio::time::timeout(Duration::from_millis(1100), ready).await;
+    let waited = tokio::time::timeout(Duration::from_millis(1200), ready).await;
     assert!(waited.is_err());
     // The destination wakes it, again and again. That time does not pass between two
     // polls of one flush.
@@ -2140,7 +2245,7 @@ async fn whoever_waited_long_for_room_does_not_wait_much_longer() {
     assert!(waited < Duration::from_millis(600), "{waited:?}");
     // It starts again.
     let started = std::time::Instant::now();
-    for _ in 0..30 {
+    for _ in 0..10 {
         store.set(|state| {
             state.needs_flush = true;
             state.skips_flushes = 1;
@@ -2148,7 +2253,7 @@ async fn whoever_waited_long_for_room_does_not_wait_much_longer() {
         soon(poll_fn(|cx| pipe.poll_ready_unpin(cx))).await.unwrap();
     }
     let waited = started.elapsed();
-    assert!(waited < Duration::from_secs(1), "{waited:?}");
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
 }
 
 type Tasks = Pin<Box<dyn Stream<Item = Result<u32, std::io::Error>> + Send>>;
@@ -2282,6 +2387,35 @@ async fn a_pipe_notices_every_wake_up_of_its_source() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         assert_eq!(store.stored(), [1], "another worker came by: {visited}");
+    }
+}
+
+/// The pipe leaves the room to a producer that has given up. Nobody else wakes the worker.
+#[tokio::test]
+async fn a_pipe_looks_for_tasks_soon_after_a_producer_gave_up() {
+    let store = Store::default();
+    let (sender, source) = quiet_source();
+    let mut pipe = source.pipe_to(backend!(store.clone()));
+    let woken = Arc::new(Woken::default());
+    let waker = Waker::from(woken.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(poll_worker(&mut pipe, &mut cx).is_none());
+    store.set(|state| state.full = true);
+    assert!(pipe.poll_ready_unpin(&mut noop()).is_pending());
+    tokio::time::sleep(Duration::from_millis(110)).await;
+    store.set(|state| state.full = false);
+    sender.send(1).unwrap();
+    woken.0.store(false, Ordering::Relaxed);
+    assert!(poll_worker(&mut pipe, &mut cx).is_none());
+    assert_eq!(store.stored(), [0; 0]);
+    let started = Instant::now();
+    while store.stored().is_empty() {
+        let waited = started.elapsed();
+        assert!(waited < Duration::from_millis(200), "it wakes itself soon");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        if woken.0.swap(false, Ordering::Relaxed) {
+            assert!(poll_worker(&mut pipe, &mut cx).is_none());
+        }
     }
 }
 
@@ -2778,10 +2912,85 @@ async fn a_producer_that_is_ready_is_not_woken() {
     assert!(!woken.0.load(Ordering::Relaxed));
 }
 
-/// The destination has no room because of a task that it could not write, whose sender
-/// knows that. Nobody else would tell the one that waits, or try again.
+type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Is not ready for a moment before each task.
+struct Pausing {
+    store: Store,
+    pause: fn() -> Pause,
+    now: Option<Pause>,
+    ready: bool,
+}
+
+impl Sink<Task<u32>> for Pausing {
+    type Error = MemoryStorageError;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if !self.ready {
+            let pause = self.pause;
+            std::task::ready!(self.now.get_or_insert_with(pause).as_mut().poll(cx));
+            self.now = None;
+            self.ready = true;
+        }
+        self.store.poll_ready_unpin(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, task: Task<u32>) -> Result<(), Self::Error> {
+        self.ready = false;
+        self.store.start_send_unpin(task)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.store.poll_flush_unpin(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.store.poll_close_unpin(cx)
+    }
+}
+
+/// Tokio makes a task yield from time to time. The destination has room all the same.
 #[tokio::test]
-async fn whoever_needs_room_gets_the_error_of_making_it() {
+async fn a_batch_of_a_producer_stays_whole_if_the_destination_pauses() {
+    let pauses: [fn() -> Pause; 3] = [
+        || Box::pin(tokio::task::yield_now()),
+        || {
+            Box::pin(async {
+                for _ in 0..3 {
+                    tokio::task::yield_now().await;
+                }
+            })
+        },
+        || Box::pin(tokio::time::sleep(Duration::from_micros(100))),
+    ];
+    for pause in pauses {
+        let store = Store::default();
+        let destination = BackendBuilder::new()
+            .database(store.clone())
+            .fetcher(|_, _, _| stream::pending::<Result<Option<Task<u32>>, MemoryStorageError>>())
+            .sink(move |store: &mut Store, _| Pausing {
+                store: store.clone(),
+                pause,
+                now: None,
+                ready: false,
+            })
+            .build()
+            .unwrap()
+            .with_codec(Identity);
+        let mut producer = no_source().pipe_to(destination).shared();
+        for task in 0..20 {
+            soon(producer.feed(Task::new(task))).await.unwrap();
+        }
+        soon(producer.flush()).await.unwrap();
+        assert_eq!(store.stored(), Vec::from_iter(0..20));
+        assert_eq!(store.0.lock().unwrap().writes, 1);
+    }
+}
+
+/// The destination has no room because of a task that it could not write, whose sender
+/// knows that. A producer waits until there is room. The pipe tells its worker each time.
+#[tokio::test]
+async fn only_a_pipe_gets_the_error_of_making_room_for_others() {
     for producer in [false, true] {
         let store = Store::default();
         store.set(|state| {
@@ -2801,14 +3010,403 @@ async fn whoever_needs_room_gets_the_error_of_making_it() {
             state.needs_flush = true;
         });
         if producer {
-            let ready = pipe.poll_ready_unpin(&mut noop());
-            assert!(matches!(ready, Poll::Ready(Err(_))));
+            assert!(ask_for_room(&mut pipe).await.is_pending());
+            assert!(!store.0.lock().unwrap().fail_next);
             let ready = pipe.poll_ready_unpin(&mut noop());
             assert!(matches!(ready, Poll::Ready(Ok(()))));
         } else {
             assert!(poll_worker(&mut pipe, &mut noop()).is_some());
             assert!(poll_worker(&mut pipe, &mut noop()).is_none());
             assert_eq!(store.stored(), [2, 1]);
+        }
+    }
+}
+
+/// The destination keeps the failed task of a producer and connects again by itself. A
+/// worker may also try to write that task and gets the errors.
+#[tokio::test]
+async fn a_producer_that_knows_its_error_waits_for_the_connection() {
+    for (worker, restarts) in [(false, false), (false, true), (true, false)] {
+        let store = Store::default();
+        let mut producer = source_of([9]).pipe_to(backend!(store.clone())).shared();
+        let mut pipe = producer.clone();
+        soon(producer.feed(Task::new(0))).await.unwrap();
+        store.set(|state| {
+            state.keeps_failed = true;
+            state.connects = Some(Duration::from_millis(250));
+            state.restarts = restarts;
+        });
+        soon(producer.flush()).await.unwrap_err();
+        let send = producer.send(Task::new(1));
+        let work = async {
+            for _ in 0..40 {
+                if worker {
+                    let _ = poll_worker(&mut pipe, &mut noop());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let (sent, ()) = soon(async { futures_util::join!(send, work) }).await;
+        sent.unwrap_or_else(|error| panic!("{worker}, {restarts}: {error:?}"));
+        let stored = store.stored();
+        assert!(stored.contains(&0) && stored.contains(&1), "{stored:?}");
+    }
+}
+
+/// The destination was full for long. Later it is not ready for a moment, which must not
+/// cut a batch in two.
+#[tokio::test]
+async fn a_producer_that_got_room_is_patient_again() {
+    let store = Store::default();
+    let mut pipe = no_source().pipe_to(backend!(store.clone()));
+    store.set(|state| state.full = true);
+    assert!(ask_for_room(&mut pipe).await.is_pending());
+    store.set(|state| state.full = false);
+    pipe.feed(Task::new(1)).await.unwrap();
+
+    store.set(|state| state.full = true);
+    let recovers = async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        store.set(|state| state.full = false);
+    };
+    let (fed, ()) = futures_util::join!(soon(pipe.feed(Task::new(2))), recovers);
+    fed.unwrap();
+    pipe.flush().await.unwrap();
+    assert_eq!(store.stored(), [1, 2]);
+    assert_eq!(store.0.lock().unwrap().writes, 1);
+}
+
+/// The result of that write is its own anyway.
+#[tokio::test]
+async fn a_producer_sends_on_while_the_destination_writes_its_tasks() {
+    let store = Store::default();
+    store.set(|state| {
+        state.buffers = Some(1);
+        state.delay = Some(Duration::from_secs(1));
+    });
+    let mut pipe = no_source().pipe_to(backend!(store.clone()));
+    pipe.feed(Task::new(1)).await.unwrap();
+    soon(pipe.feed(Task::new(2))).await.unwrap();
+    assert!(store.0.lock().unwrap().writing.is_some());
+    soon(pipe.flush()).await.unwrap();
+    assert_eq!(store.stored(), [1, 2]);
+}
+
+/// The flush that a producer or the pipe makes for room writes a task of others. While it
+/// runs, there is room for the next one.
+#[tokio::test]
+async fn whoever_makes_room_gets_no_result_of_an_earlier_write() {
+    for first_is_pipe in [false, true] {
+        let store = Store::default();
+        store.set(|state| {
+            state.buffers = Some(1);
+            state.buffer = vec![0];
+            state.keeps_failed = true;
+            state.fail_next = true;
+            state.delay = Some(Duration::from_millis(5));
+        });
+        let mut producer = source_of([9]).pipe_to(backend!(store.clone())).shared();
+        let mut pipe = producer.clone();
+        if first_is_pipe {
+            assert!(poll_worker(&mut pipe, &mut noop()).is_none());
+            assert!(store.0.lock().unwrap().writing.is_some());
+        }
+        soon(producer.send(Task::new(1))).await.unwrap();
+        assert_eq!(store.stored(), [0, 1], "{first_is_pipe}");
+        assert!(!store.0.lock().unwrap().fail_next);
+    }
+}
+
+/// The producer gets the result of the running write anyway.
+#[tokio::test]
+async fn room_during_a_flush_of_own_tasks_is_used_at_once() {
+    let store = Store::default();
+    store.set(|state| {
+        state.buffers = Some(1);
+        state.delay = Some(Duration::from_secs(1000));
+    });
+    let mut producer = source_of([9]).pipe_to(backend!(store.clone())).shared();
+    producer.feed(Task::new(1)).await.unwrap();
+    // It begins the flush. The store wakes nobody for the room that this makes, but the end
+    // of this time makes the producer ask again.
+    let time = Duration::from_millis(200);
+    let wait = tokio::time::timeout(time, producer.feed(Task::new(2)));
+    wait.await.expect("there is room").unwrap();
+    assert_eq!(store.0.lock().unwrap().writing, Some(vec![1]));
+}
+
+/// The same after an earlier flush for room, which has taken long.
+#[tokio::test]
+async fn whoever_makes_room_again_gets_no_result_of_an_earlier_write() {
+    let store = Store::default();
+    let mut producer = source_of([9]).pipe_to(backend!(store.clone())).shared();
+    for (round, delay) in [(1, 1200), (2, 200)] {
+        store.set(|state| {
+            state.buffers = Some(1);
+            state.buffer = vec![0];
+            state.keeps_failed = true;
+            state.fail_next = round == 2;
+            state.delay = Some(Duration::from_millis(delay));
+        });
+        soon(producer.send(Task::new(round))).await.unwrap();
+        assert_eq!(store.stored().last(), Some(&round));
+    }
+}
+
+/// The same if somebody completes the flush of the producer after the slow one.
+#[tokio::test]
+async fn whoever_makes_room_after_its_own_flush_gets_no_result_of_an_earlier_write() {
+    room_after_a_flush_in_turn(false).await;
+}
+
+#[tokio::test]
+async fn whoever_makes_room_after_the_flush_of_a_worker_gets_no_result_of_an_earlier_write() {
+    room_after_a_flush_in_turn(true).await;
+}
+
+async fn room_after_a_flush_in_turn(by_worker: bool) {
+    let store = Store::default();
+    store.set(|state| {
+        state.buffers = Some(1);
+        state.buffer = vec![0];
+        state.delay = Some(Duration::from_millis(1400));
+    });
+    let source = stream::iter((!by_worker).then_some(Ok(9))).chain(no_source());
+    let mut producer = source.pipe_to(backend!(store.clone())).shared();
+    soon(producer.feed(Task::new(1))).await.unwrap();
+    store.set(|state| {
+        state.delay = Some(Duration::from_millis(200));
+        state.sent_by_others = Some((2, 7));
+        state.bad = Some(7);
+    });
+    // The pipe waits for the flush of the producer. Its worker does not come back, unless
+    // it completes that flush.
+    let mut pipe = producer.clone();
+    let polls = poll_fn(|cx| {
+        assert!(poll_worker(&mut pipe, cx).is_none());
+        if by_worker && store.stored() != [0, 1] {
+            return Poll::Pending;
+        }
+        Poll::Ready(())
+    });
+    soon(polls).await;
+    // The destination has room as soon as it writes, which this notices at once.
+    let ticks = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        result = soon(producer.send(Task::new(2))) => result.unwrap(),
+        () = ticks => {}
+    }
+    assert_eq!(store.stored(), [0, 1, 2]);
+}
+
+/// Whoever needs room does not wait for the end of a pause then.
+#[tokio::test]
+async fn the_end_of_a_long_flush_for_room_is_noticed_at_once() {
+    // It ends at the beginning of a long pause.
+    let time = Duration::from_millis(2250);
+    let run = async |has_worker: bool, has_one_waker: bool, wakes_often: bool| {
+        let store = Store::default();
+        store.set(|state| {
+            state.needs_flush = true;
+            state.flushes_wait = has_one_waker;
+            state.fetches = has_one_waker;
+            state.flush_polls = 1;
+            state.flush_time = (!has_one_waker).then_some(time);
+        });
+        let ends = store.clone();
+        tokio::spawn(async move {
+            let end = tokio::time::Instant::now() + time;
+            // It may wake whoever waits before that, too.
+            while wakes_often && end.elapsed().is_zero() {
+                let next = tokio::time::Instant::now() + Duration::from_millis(120);
+                tokio::time::sleep_until(next.min(end)).await;
+                ends.set(|_| {});
+            }
+            tokio::time::sleep_until(end).await;
+            ends.set(|state| state.flushes_wait = false);
+        });
+        let source = stream::iter(has_worker.then_some(Ok(1))).chain(no_source());
+        let mut producer = source.pipe_to(backend!(store.clone())).shared();
+        let started = std::time::Instant::now();
+        if has_worker {
+            let worker = WorkerContext::new("pipe");
+            let sent = poll_fn(|cx| {
+                assert!(producer.poll_next(cx, &worker).is_pending());
+                if store.0.lock().unwrap().needs_flush {
+                    return Poll::Pending;
+                }
+                Poll::Ready(())
+            });
+            soon(sent).await;
+        } else {
+            soon(producer.feed(Task::new(1))).await.unwrap();
+        }
+        let late = started.elapsed() - time;
+        assert!(
+            late < Duration::from_millis(200),
+            "{late:?}, {has_worker}, {has_one_waker}, {wakes_often}"
+        );
+    };
+    tokio::join!(
+        run(false, false, false),
+        run(false, true, false),
+        run(false, true, true),
+        run(true, false, false),
+        run(true, true, false),
+        run(true, true, true),
+    );
+}
+
+/// The destination needs a while to get ready, and a flush makes it start again. A worker
+/// that comes about as late does not keep the producer out all the time.
+#[tokio::test]
+async fn a_late_worker_leaves_room_to_a_producer() {
+    let store = Store::default();
+    store.set(|state| {
+        state.two_steps = true;
+        state.undoes_steps = true;
+        state.step_times = 1;
+        state.step_time = Some(Duration::from_millis(20));
+        state.delay = Some(Duration::from_millis(5));
+    });
+    let source = stream::repeat(1).then(async |task| {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        Ok::<_, std::io::Error>(task)
+    });
+    let pipe = PipeExt::pipe_to(source.boxed(), backend!(store.clone())).shared();
+    let (mut piped, mut producer) = (pipe.clone(), pipe);
+    let worker = async {
+        let notify = Arc::new(Notify::default());
+        let waker = futures_util::task::waker(notify.clone());
+        loop {
+            let _ = poll_worker(&mut piped, &mut Context::from_waker(&waker));
+            notify.0.notified().await;
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+    };
+    let sends = async {
+        for task in 100..110 {
+            producer.send(Task::new(task)).await.unwrap();
+        }
+    };
+    let time = Duration::from_secs(5);
+    let result = tokio::time::timeout(time, async {
+        tokio::select! {
+            () = worker => {}
+            () = sends => {}
+        }
+    });
+    assert!(result.await.is_ok(), "it stored {:?}", store.stored());
+}
+
+/// The destination needs several steps to get room, and each poll of the flush that goes on
+/// makes it start again.
+#[tokio::test]
+async fn a_destination_can_get_room_in_steps_during_a_flush() {
+    can_get_room_in_steps(None).await;
+}
+
+/// The flush also wakes whoever polled it last all the time.
+#[tokio::test]
+async fn a_destination_can_get_room_in_steps_during_a_flush_with_steps() {
+    can_get_room_in_steps(Some(Duration::from_millis(20))).await;
+}
+
+async fn can_get_room_in_steps(flush_time: Option<Duration>) {
+    let run = async |has_own_task: bool, has_producer: bool, has_worker: bool| {
+        let store = Store::default();
+        let task = if has_producer { None } else { Some(Ok(9)) };
+        let source = stream::iter(task).chain(no_source());
+        let mut producer = source.pipe_to(backend!(store.clone())).shared();
+        if has_own_task {
+            producer.feed(Task::new(0)).await.unwrap();
+        }
+        store.set(|state| {
+            state.buffer = vec![0];
+            state.delay = Some(Duration::from_secs(1000));
+            state.undoes_steps = true;
+            state.step_time = Some(Duration::from_millis(30));
+            state.step_times = 5;
+            state.flush_time = flush_time;
+            state.flush_polls = flush_time.map_or(0, |_| usize::MAX);
+        });
+        let mut pipe = producer.clone();
+        let feed = async {
+            if has_producer {
+                producer.feed(Task::new(9)).await.unwrap();
+            }
+        };
+        let is_sent = poll_fn(|cx| {
+            if has_worker {
+                let next = pipe.poll_next(cx, &WorkerContext::new("pipe"));
+                assert!(next.is_pending());
+            }
+            if store.0.lock().unwrap().buffer.ends_with(&[9]) {
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        });
+        // This looks at the second one after the first one, unlike `tokio::join!`.
+        let sent = futures_util::future::join(feed, is_sent);
+        let sent = tokio::time::timeout(Duration::from_secs(10), sent).await;
+        sent.unwrap_or_else(|_| panic!("{has_own_task}, {has_producer}, {has_worker}"));
+    };
+    tokio::join!(
+        run(false, true, false),
+        run(true, true, false),
+        run(false, false, true),
+        run(false, true, true),
+    );
+}
+
+/// Each of its polls writes a part.
+#[tokio::test]
+async fn a_flush_for_room_can_take_many_steps() {
+    let store = Store::default();
+    store.set(|state| {
+        state.needs_flush = true;
+        state.flush_polls = 60;
+        state.flush_time = Some(Duration::from_millis(30));
+    });
+    let mut producer = no_source().pipe_to(backend!(store.clone())).shared();
+    soon(producer.feed(Task::new(1))).await.unwrap();
+    assert_eq!(store.0.lock().unwrap().flush_polls, 0);
+}
+
+/// Some flushes end only once a worker has taken every task.
+#[tokio::test]
+async fn room_during_a_flush_for_room_is_used() {
+    for first_is_pipe in [false, true] {
+        for next_is_pipe in [false, true] {
+            let store = Store::default();
+            store.set(|state| {
+                state.buffers = Some(1);
+                state.buffer = vec![0];
+                state.delay = Some(Duration::from_secs(1000));
+            });
+            let mut producer = source_of([9]).pipe_to(backend!(store.clone())).shared();
+            let mut pipe = producer.clone();
+            let started = std::time::Instant::now();
+            if first_is_pipe {
+                assert!(poll_worker(&mut pipe, &mut noop()).is_none());
+                assert!(store.0.lock().unwrap().writing.is_some());
+            }
+            if next_is_pipe {
+                let worker = WorkerContext::new("pipe");
+                let run = poll_fn(|cx| pipe.poll_next(cx, &worker));
+                let time = Duration::from_millis(1500);
+                assert!(tokio::time::timeout(time, run).await.is_err());
+            } else {
+                soon(producer.feed(Task::new(1))).await.unwrap();
+            }
+            let time = started.elapsed();
+            assert!(time < Duration::from_secs(2), "it took {time:?}");
+            let sent = store.0.lock().unwrap().buffer.clone();
+            assert_eq!(sent, [if next_is_pipe { 9 } else { 1 }], "{first_is_pipe}");
         }
     }
 }
@@ -2825,11 +3423,28 @@ async fn a_flush_of_a_full_destination_is_not_ok_while_a_task_is_not_stored() {
     let mut pipe = no_source().pipe_to(backend!(store.clone()));
     pipe.feed(Task::new(1)).await.unwrap();
     pipe.flush().await.unwrap_err();
-    let ready = pipe.poll_ready_unpin(&mut noop());
-    assert!(matches!(ready, Poll::Ready(Err(_))));
+    assert!(ask_for_room(&mut pipe).await.is_pending());
     pipe.flush().await.unwrap_err();
     store.set(|state| state.down = false);
     pipe.flush().await.unwrap();
+    assert_eq!(store.stored(), [1]);
+}
+
+/// It gets the error whenever it asks, not after longer and longer times.
+#[test]
+fn a_pipe_without_room_reports_each_failed_write() {
+    let store = Store::default();
+    store.set(|state| {
+        state.keeps_failed = true;
+        state.down = true;
+        state.room = Some(1);
+    });
+    let mut pipe = source_of([1, 2]).pipe_to(backend!(store.clone()));
+    for _ in 0..20 {
+        assert!(poll_worker(&mut pipe, &mut noop()).is_some());
+    }
+    store.set(|state| state.down = false);
+    assert!(poll_worker(&mut pipe, &mut noop()).is_none());
     assert_eq!(store.stored(), [1]);
 }
 
@@ -2850,8 +3465,10 @@ async fn a_producer_that_makes_room_gets_its_own_error() {
             fail_leftover(&store, &mut pipe);
         }
         store.set(|state| state.needs_flush = true);
-        let ready = pipe.poll_ready_unpin(&mut noop());
-        assert!(matches!(ready, Poll::Ready(Err(_))), "{flushed}");
+        let ready = ask_for_room(&mut pipe).await;
+        // If it has flushed, it knows the error.
+        assert_eq!(matches!(ready, Poll::Ready(Err(_))), !flushed, "{flushed}");
+        assert_eq!(ready.is_pending(), flushed);
     }
 }
 
@@ -2869,19 +3486,18 @@ async fn a_pipe_and_a_producer_flush_again_after_the_destination_woke_them() {
         let mut other = inner.clone();
         other.send(Task::new(1)).await.unwrap_err();
         let mut pipe = no_source().pipe_to(inner);
-        let mut poll = || {
+        for down in [true, false] {
+            store.set(|state| state.down = down);
+            assert_eq!(store.stored(), [0; 0]);
             for _ in 0..5 {
                 if producer {
                     assert!(pipe.poll_ready_unpin(&mut noop()).is_pending());
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 } else {
                     assert!(poll_worker(&mut pipe, &mut noop()).is_none());
                 }
             }
-        };
-        poll();
-        store.set(|state| state.down = false);
-        assert_eq!(store.stored(), [0; 0]);
-        poll();
+        }
         assert_eq!(store.stored(), [1], "{producer}");
     }
 }
@@ -2989,7 +3605,7 @@ async fn a_task_sent_after_a_flush_for_room_is_flushed() {
         if flushes {
             assert!(pipe.poll_flush_unpin(&mut noop()).is_ready());
         } else {
-            assert!(pipe.poll_ready_unpin(&mut noop()).is_pending());
+            assert!(ask_for_room(&mut pipe).await.is_pending());
         }
         assert_eq!(store.stored(), [1], "{flushes}");
     }
@@ -3185,7 +3801,7 @@ async fn a_producer_flushes_its_own_tasks_when_it_needs_room() {
         });
         assert!(poll_worker(&mut worker, &mut noop()).is_none());
         producer.feed(Task::new(1)).await.unwrap();
-        let ready = producer.poll_ready_unpin(&mut noop());
+        let ready = ask_for_room(&mut producer).await;
         if fails {
             // The task is gone, and the producer has to know.
             assert!(matches!(ready, Poll::Ready(Err(_))));
@@ -3214,17 +3830,18 @@ async fn a_producer_whose_tasks_failed_retries_them_when_it_needs_room() {
     producer.feed(Task::new(1)).await.unwrap();
     producer.flush().await.unwrap_err();
     assert!(poll_worker(&mut worker, &mut noop()).is_some());
-    for _ in 0..3 {
-        let ready = producer.poll_ready_unpin(&mut noop());
-        assert!(matches!(ready, Poll::Ready(Err(_))));
-    }
+    // It knows the error, so it only waits.
+    let waits = poll_fn(|cx| producer.poll_ready_unpin(cx));
+    let waits = tokio::time::timeout(Duration::from_millis(400), waits).await;
+    assert!(waits.is_err());
 
     // The next flush writes the task, but it takes up the room until a worker takes it.
     store.set(|state| state.down = false);
     let woken = Arc::new(Woken::default());
     let waker = Waker::from(woken.clone());
     let mut cx = Context::from_waker(&waker);
-    assert!(producer.poll_ready_unpin(&mut cx).is_pending());
+    let ready = ask_for_room_with(&woken, &mut producer).await;
+    assert!(ready.is_pending());
     assert_eq!(store.stored(), [1]);
     assert!(woken.0.swap(false, Ordering::Relaxed), "it asks again");
     assert!(producer.poll_ready_unpin(&mut cx).is_pending());
