@@ -212,6 +212,11 @@ type ArcMemorySink<Args> = Arc<
 /// Flushing a handle does not write what another handle fed. The tasks of a
 /// dropped handle are written by the next handle that uses the sink.
 ///
+/// If the underlying sink does not get ready for 100 ms, waiting for send readiness
+/// flushes it, and can return the error of tasks that this handle has sent before. If that
+/// flush takes longer than a second, others send tasks before it ends, and get its error as
+/// well. If it does not help, it tries again after longer and longer times, up to a minute.
+///
 /// Successful readiness reserves the next send for this handle. Other clones
 /// wait for send readiness until it sends, flushes, closes, or drops. Flushing
 /// or closing the sink does not wait for another handle's unused permit.
@@ -336,7 +341,7 @@ impl<Args> MemorySink<Args> {
                     turns.finish_close(handle, result)
                 }
                 _ => {
-                    let result = ready!(sink.poll_ready_unpin(cx));
+                    let result = ready!(turns.poll_room(handle, &mut **sink, cx));
                     if result.is_ok() {
                         self.ready = permit;
                     } else {

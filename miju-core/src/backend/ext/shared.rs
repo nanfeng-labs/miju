@@ -85,6 +85,14 @@ impl<B> Drop for NotifyOnUnlock<'_, B> {
 /// result the next time it is used. An idle, cancelled, or dropped handle
 /// therefore delays nobody.
 ///
+/// Some backends have no room for another task until somebody flushes them. If a
+/// backend does not get ready for 100 ms, a handle that waits for it therefore flushes
+/// it. Its tasks may then be written in several parts, and `poll_ready` can return their
+/// error. If that flush takes longer than a second, others send tasks before it ends, and
+/// get its error as well. If the backend is full of tasks that a failed flush left there, the handle
+/// waits until the backend can write them. It tries again after longer and longer times,
+/// up to a minute, so it may notice that late.
+///
 /// While the backend holds another handle's tasks, `poll_ready` reports readiness
 /// for up to 1,024 tasks, which stay in this handle until it flushes. With many
 /// producers, one flush for several tasks, as in [`SinkExt::send_all`], is faster
@@ -203,12 +211,12 @@ impl<B: WireFormatBackend> Shared<B> {
                 return Poll::Ready(Ok(()));
             }
             while !self.sink.is_empty() {
-                ready!(guard.poll_ready_unpin(cx))?;
+                ready!(turns.poll_room(handle, &mut *guard, cx))?;
                 let task = self.sink.pop_front().unwrap();
                 turns.send(handle, None, || guard.start_send_unpin(task))?;
             }
             if operation == Operation::SinkReady {
-                return guard.poll_ready_unpin(cx);
+                return turns.poll_room(handle, &mut *guard, cx);
             }
             let result = ready!(guard.poll_flush_unpin(cx));
             Poll::Ready(turns.finish(handle, result))
@@ -256,7 +264,8 @@ where
         let _notify;
         let mut guard = ready!(Self::poll_lock(&self.inner, key, cx));
         _notify = NotifyOnUnlock::new(&self.inner);
-        let waker = self.inner.turns.relay.register(key, cx);
+        self.inner.turns.relay.register(key, cx);
+        let waker = waker_ref(&self.inner.turns.wakers.backend);
         guard.poll_ready(&mut Context::from_waker(&waker), worker)
     }
 
@@ -272,7 +281,8 @@ where
         if self.inner.ended.load(Ordering::Acquire) {
             return Poll::Ready(None);
         }
-        let waker = self.inner.turns.relay.register(key, cx);
+        self.inner.turns.relay.register(key, cx);
+        let waker = waker_ref(&self.inner.turns.wakers.backend);
         let next = guard.poll_next(&mut Context::from_waker(&waker), worker);
         if matches!(next, Poll::Ready(None)) {
             // An ended backend must not be polled again and wakes nobody, so
@@ -292,7 +302,8 @@ where
         let _notify;
         let mut guard = ready!(Self::poll_lock(&self.inner, key, cx));
         _notify = NotifyOnUnlock::new(&self.inner);
-        let waker = self.inner.turns.relay.register(key, cx);
+        self.inner.turns.relay.register(key, cx);
+        let waker = waker_ref(&self.inner.turns.wakers.backend);
         guard.poll_close(&mut Context::from_waker(&waker), worker)
     }
 }
@@ -329,9 +340,10 @@ where
                 turns.collect(&mut this.handle)?;
                 if turns.may_send(&this.handle, false) {
                     // Another handle may have used the capacity this handle was told about.
-                    let waker = waker_ref(&turns.relay);
+                    let waker = waker_ref(&turns.wakers.sink);
                     let mut cx = Context::from_waker(&waker);
                     if let Poll::Ready(ready) = guard.poll_ready_unpin(&mut cx) {
+                        turns.answered();
                         ready?;
                         let send = || guard.start_send_unpin(item);
                         return turns.send(&mut this.handle, None, send);
