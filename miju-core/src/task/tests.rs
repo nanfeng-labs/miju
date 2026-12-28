@@ -1,6 +1,14 @@
 //! Task construction, payload conversion, and context sharing behavior.
 
-use std::{panic::catch_unwind, sync::Arc};
+use std::{
+    panic::catch_unwind,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::{Context, Wake, Waker},
+    thread,
+};
 
 use crate::task::{
     Task,
@@ -8,6 +16,7 @@ use crate::task::{
     metadata::{Metadata, MetadataStore},
     status::Status,
     task_id::TaskId,
+    waiting::Waiting,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -376,4 +385,89 @@ fn rebuilding_retains_context_but_explicit_resets_do_not_change_observers() {
     reset.raw_status().store(Status::Queued);
     assert_eq!((reset.attempt(), reset.status()), (1, Status::Queued));
     assert_eq!((original.attempt(), original.status()), (3, Status::Done));
+}
+
+fn is_empty(waiting: &Waiting) -> bool {
+    waiting
+        .poll_below(1, &Context::from_waker(Waker::noop()))
+        .is_ready()
+}
+
+#[test]
+fn a_changed_task_keeps_its_place() {
+    let waiting = Arc::new(Waiting::default());
+    let mut task = Task::new(1);
+    task.wait_in(&waiting);
+    let copy = task.clone();
+    let task = task
+        .map_id_type()
+        .into_builder()
+        .build()
+        .map_args(|n| n + 1);
+    assert!(!is_empty(&waiting));
+    task.stop_waiting();
+    assert!(is_empty(&waiting));
+    copy.stop_waiting();
+    drop((task, copy));
+    assert!(is_empty(&waiting), "a place is left once");
+}
+
+#[test]
+fn a_task_that_goes_on_to_another_pipe_leaves_the_first() {
+    let (first, second) = (Arc::new(Waiting::default()), Arc::new(Waiting::default()));
+    let mut task = Task::new(1);
+    task.wait_in(&first);
+    let _kept = task.ctx().clone();
+    task.wait_in(&second);
+    assert!(is_empty(&first));
+    assert!(!is_empty(&second));
+}
+
+/// The pipe must not sleep if a place is left while it registers its waker.
+#[test]
+fn a_place_left_during_the_check_is_not_missed() {
+    struct Woken(AtomicBool);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    const ROUNDS: usize = 20_000;
+    let rounds: Vec<_> = (0..ROUNDS)
+        .map(|_| {
+            let waiting = Arc::new(Waiting::default());
+            (waiting.enter(), waiting)
+        })
+        .collect();
+    let (started, left) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let wait_for = |counter: &AtomicUsize, round| {
+        while counter.load(Ordering::SeqCst) < round {
+            thread::yield_now();
+        }
+    };
+    let mut missed = 0;
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for (round, (place, _)) in (1..).zip(&rounds) {
+                wait_for(&started, round);
+                place.leave();
+                left.store(round, Ordering::SeqCst);
+            }
+        });
+        for (round, (_, waiting)) in (1..).zip(&rounds) {
+            let woken = Arc::new(Woken(AtomicBool::new(false)));
+            let waker = Waker::from(woken.clone());
+            started.store(round, Ordering::SeqCst);
+            // The other thread needs a moment to start. Try many lengths of it.
+            for _ in 0..round % 200 {
+                std::hint::spin_loop();
+            }
+            let ready = waiting
+                .poll_below(1, &Context::from_waker(&waker))
+                .is_ready();
+            wait_for(&left, round);
+            missed += usize::from(!ready && !woken.0.load(Ordering::SeqCst));
+        }
+    });
+    assert_eq!(missed, 0);
 }

@@ -267,7 +267,7 @@ impl<B: WireFormatBackend> Shared<B> {
         let sends = operation == Operation::SinkReady || !self.sink.is_empty();
         let purpose = if sends { Purpose::Send } else { Purpose::Flush };
         turns.poll(&mut self.handle, operation, cx, |handle, cx| {
-            if !ready!(turns.poll_turn(handle, purpose, &mut *guard, cx))? {
+            if !ready!(turns.poll_turn(handle, purpose, |cx| guard.poll_flush_unpin(cx), cx))? {
                 return Poll::Ready(Ok(()));
             }
             while !self.sink.is_empty() {

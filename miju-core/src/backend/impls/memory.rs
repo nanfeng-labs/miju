@@ -323,7 +323,7 @@ impl<Args> MemorySink<Args> {
         };
         let turns = &self.turns;
         turns.poll(&mut self.handle, operation, cx, |handle, cx| {
-            if !ready!(turns.poll_turn(handle, purpose, &mut **sink, cx))? {
+            if !ready!(turns.poll_turn(handle, purpose, |cx| sink.poll_flush_unpin(cx), cx))? {
                 return Poll::Ready(Ok(()));
             }
             Poll::Ready(match operation {
