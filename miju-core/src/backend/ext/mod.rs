@@ -58,6 +58,8 @@ pub mod inspect_err;
 pub mod instrument;
 /// A wrapper that allows merging a backend with a stream
 pub mod interleave;
+#[cfg(feature = "shared")]
+mod line;
 
 /// A wrapper that allows mapping the error type of a backend from `Self::Error` to another error type `E2`.
 pub mod map_err;
