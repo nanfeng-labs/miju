@@ -7,7 +7,10 @@ use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use crate::backend::ext::line::{Line, PATIENCE};
-use crate::backend::turn::{Handle, Operation, Purpose, Turns};
+use crate::backend::turn::{
+    Earlier, Handle, Operation, PassOn, Purpose, Report, Turns, clone_earlier, note_accepted,
+    note_earlier,
+};
 use crate::backend::*;
 use crate::task::Task;
 use crate::worker::context::WorkerContext;
@@ -356,29 +359,60 @@ impl<B: WireFormatBackend> Shared<B> {
         B: Backend<Error = Err> + Sink<Task<B::Compact>, Error = Err> + Unpin,
         Err: std::error::Error + Send + Sync + 'static,
     {
+        let mut meaning = PassOn::default();
         let turns = &self.inner.turns;
-        turns.collect(&mut self.handle)?;
+        let collected = turns.collect(&mut self.handle);
+        collected.inspect_err(|_| meaning.note_with(&self.sink, false))?;
         let key = (self.handle.id(), operation);
         let _notify;
         let mut guard = ready!(Self::poll_lock(&self.inner, &mut self.waits, key, cx));
         _notify = NotifyOnUnlock::new(&self.inner);
         let sends = operation == Operation::SinkReady || !self.sink.is_empty();
         let purpose = if sends { Purpose::Send } else { Purpose::Flush };
-        turns.poll(&mut self.handle, operation, cx, |handle, cx| {
+        let result = turns.poll(&mut self.handle, operation, cx, |handle, cx| {
             if !ready!(turns.poll_turn(handle, purpose, |cx| guard.poll_flush_unpin(cx), cx))? {
                 return Poll::Ready(Ok(()));
             }
             while !self.sink.is_empty() {
                 ready!(turns.poll_room(handle, &mut *guard, cx))?;
                 let task = self.sink.pop_front().unwrap();
-                turns.send(handle, None, || guard.start_send_unpin(task))?;
+                let send_id = task.send_id();
+                turns
+                    .send(handle, None, send_id, false, || {
+                        guard.start_send_unpin(task)
+                    })
+                    // Whoever gets this error has sent that task before.
+                    .inspect_err(|_| {
+                        let mut earlier = clone_earlier();
+                        match &mut earlier {
+                            Earlier::Report(report) => {
+                                if let Some(id) = send_id {
+                                    report.doubt.push(id);
+                                }
+                                report.doubt_others = true;
+                            }
+                            Earlier::Unknown | Earlier::Unaffected(_) => {
+                                earlier = Earlier::Report(Report {
+                                    doubt: send_id.into_iter().collect(),
+                                    doubt_others: true,
+                                    ..Report::default()
+                                });
+                            }
+                        }
+                        note_earlier(earlier);
+                    })?;
             }
             if operation == Operation::SinkReady {
                 return turns.poll_room(handle, &mut *guard, cx);
             }
             let result = ready!(guard.poll_flush_unpin(cx));
             Poll::Ready(turns.finish(handle, result))
-        })
+        });
+        // Another layer may poll this one when it is sent a task.
+        if matches!(result, Poll::Ready(Err(_))) {
+            meaning.note_with(&self.sink, true);
+        }
+        result
     }
 
     fn register_waker(inner: &Inner<B>, key: (usize, Operation), cx: &Context<'_>) {
@@ -494,40 +528,64 @@ where
 {
     type Error = Err;
     fn start_send(self: Pin<&mut Self>, item: Task<B::Compact>) -> Result<(), Self::Error> {
+        let (mut meaning, item) = (PassOn::default(), item);
         let this = self.get_mut();
         let turns = &this.inner.turns;
-        turns.collect(&mut this.handle)?;
+        let collected = turns.collect(&mut this.handle);
+        collected.inspect_err(|_| meaning.note_with(&this.sink, false))?;
+        let send_id = item.send_id();
 
         // A task must not overtake those in the buffer.
         if this.sink.is_empty() {
             let _notify;
             if let Some(mut guard) = this.inner.backend.try_lock() {
                 _notify = NotifyOnUnlock::new(&this.inner);
-                turns.collect(&mut this.handle)?;
+                let collected = turns.collect(&mut this.handle);
+                collected.inspect_err(|_| meaning.note_with(&this.sink, false))?;
                 if turns.may_send(&this.handle, false) {
                     // Another handle may have used the capacity this handle was told about.
                     let waker = waker_ref(&turns.wakers.sink);
                     let mut cx = Context::from_waker(&waker);
+                    note_earlier(Earlier::Unknown);
                     if let Poll::Ready(ready) = guard.poll_ready_unpin(&mut cx) {
+                        if ready.is_err() {
+                            meaning.note_with(&this.sink, true);
+                        }
                         turns.answered();
                         ready?;
-                        let send = || guard.start_send_unpin(item);
-                        return turns.send(&mut this.handle, None, send);
+                        let result = turns.send(&mut this.handle, None, send_id, false, || {
+                            guard.start_send_unpin(item)
+                        });
+                        match result {
+                            Ok(sent) => {
+                                let id = (!sent.tainted).then_some(send_id).flatten();
+                                note_accepted(id, sent.already_stored);
+                                return Ok(());
+                            }
+                            Err(err) => {
+                                meaning.note_with(&this.sink, false);
+                                return Err(err);
+                            }
+                        }
                     }
                 }
             }
         }
         this.sink.push_back(item);
+        note_accepted(send_id, false);
         Ok(())
     }
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        this.inner.turns.collect(&mut this.handle)?;
+        let mut meaning = PassOn::default();
+        let collected = this.inner.turns.collect(&mut this.handle);
+        collected.inspect_err(|_| meaning.note_with(&this.sink, false))?;
         // Taking turns now would make every handle flush after a task or two. Keep
         // this handle's tasks together instead, and write them all in its turn.
         if this.sink.len() < BATCH_LIMIT && this.inner.turns.is_taken(&this.handle) {
             return Poll::Ready(Ok(()));
         }
+        drop(meaning);
         this.poll_sink(Operation::SinkReady, cx)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {

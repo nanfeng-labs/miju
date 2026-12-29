@@ -7,7 +7,11 @@ use futures_sink::Sink;
 use futures_util::SinkExt;
 use futures_util::TryStreamExt;
 
-use crate::{backend::*, task::Task, worker::context::WorkerContext};
+use crate::{
+    backend::{turn::with_error, *},
+    task::Task,
+    worker::context::WorkerContext,
+};
 
 /// A `Backend` wrapper that maps the backend's error type `Self::Error` into `E2`.
 #[derive(Debug, Clone)]
@@ -67,25 +71,25 @@ where
         let this = self.get_mut();
         this.backend
             .start_send_unpin(item)
-            .map_err(|err| (this.f)(err))
+            .map_err(|err| with_error(|| (this.f)(err)))
     }
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
         this.backend
             .poll_ready_unpin(cx)
-            .map_err(|err| (this.f)(err))
+            .map_err(|err| with_error(|| (this.f)(err)))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
         this.backend
             .poll_flush_unpin(cx)
-            .map_err(|err| (this.f)(err))
+            .map_err(|err| with_error(|| (this.f)(err)))
     }
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
         this.backend
             .poll_close_unpin(cx)
-            .map_err(|err| (this.f)(err))
+            .map_err(|err| with_error(|| (this.f)(err)))
     }
 }
 

@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix(core): track per-task send ids so failed sends release only lost keys ([#218](https://github.com/nanfeng-labs/miju/pull/218))
 - fix(core): flush a full sink when a handle waits for room ([#217](https://github.com/nanfeng-labs/miju/pull/217))
 - fix(core): let operations of a Shared backend take turns ([#216](https://github.com/nanfeng-labs/miju/pull/216))
 - fix(core): keep a busy task from starving others on a Shared backend ([#211](https://github.com/nanfeng-labs/miju/pull/211))
@@ -125,6 +126,14 @@ again. Check these cases:
 - If the sink has no room for a whole batch, or needs longer than 100 ms to get ready, the
   batch is written in several parts. If a part fails and the producer sends the whole
   batch again, tasks can be stored twice.
+
+**Upgrading: idempotency keys after a failed send.** When a sink below a
+`MemorySink` reports an error from `start_send`, keys of tasks whose write
+definitely failed are released so retries work instead of returning a false
+`Ok`. With a custom sink that does not report which earlier tasks were
+affected, or when a layer in between buffers, drops or clones tasks, affected
+unflushed keys stay in doubt: resending them returns an error until a flush of
+those tasks fails.
 
 ## [0.3.0](https://github.com/nanfeng-labs/miju/releases/tag/v0.3.0)
 
