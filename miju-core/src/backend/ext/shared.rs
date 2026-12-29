@@ -4,7 +4,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
+use std::time::Instant;
 
+use crate::backend::ext::line::{Line, PATIENCE};
 use crate::backend::turn::{Handle, Operation, Purpose, Turns};
 use crate::backend::*;
 use crate::task::Task;
@@ -13,12 +15,15 @@ use dashmap::DashMap;
 use futures_core::ready;
 use futures_sink::Sink;
 use futures_util::lock::{Mutex, MutexGuard};
-use futures_util::task::waker_ref;
+use futures_util::task::{waker, waker_ref};
 use futures_util::{SinkExt, StreamExt};
 use tokio::runtime::{self, RuntimeFlavor};
 
 /// How many tasks a handle keeps while the sink holds another handle's tasks.
 const BATCH_LIMIT: usize = 1024;
+
+/// Stands for all asynchronous operations that wait, beside the keys of handles.
+const LINE: (usize, Operation) = (usize::MAX, Operation::BackendReady);
 
 /// How often a thread unlocks shared backends before it frees the task it woke last.
 const UNLOCKS: usize = 1024;
@@ -70,39 +75,108 @@ fn free_woken_task() {
 struct Inner<B> {
     backend: Mutex<B>,
     wakers: DashMap<(usize, Operation), Waker>,
+    // Asynchronous operations that wait for the lock.
+    line: Arc<Line>,
     turns: Turns,
     // One handle has seen the end of the input. Accessed under the backend lock.
     ended: AtomicBool,
 }
 
 impl<B> Inner<B> {
-    fn wake_all(&self) {
+    /// Wakes those that wait for the lock, after an asynchronous `operation` or a poll.
+    fn wake_all(&self, operation: bool) {
         let keys: Vec<_> = self.wakers.iter().map(|entry| *entry.key()).collect();
         // Consume the batch before callbacks can reenter and notify again.
         let wakers: Vec<_> = keys
             .into_iter()
             .filter_map(|key| self.wakers.remove(&key).map(|(_, waker)| waker))
             .collect();
-        for waker in wakers {
+        let next = operation.then(|| self.line.end());
+        for waker in wakers.into_iter().chain(next.into_iter().flatten()) {
             waker.wake();
+        }
+    }
+
+    /// Wakes the line after the next unlock.
+    fn register_line(&self) {
+        self.wakers.insert(LINE, waker(self.line.clone()));
+    }
+
+    /// Locks the backend for an asynchronous operation.
+    fn lock(&self) -> Lock<'_, B> {
+        Lock {
+            inner: self,
+            place: None,
         }
     }
 }
 
-// Declare before the backend guard, initialize only after acquiring the lock.
-struct NotifyOnUnlock<'a, B>(&'a Inner<B>);
+/// Waits for the lock, and lets those go first that came too late for it before.
+struct Lock<'a, B> {
+    inner: &'a Inner<B>,
+    /// Its place in the line, once it has to wait.
+    place: Option<u64>,
+}
+
+impl<'a, B> Future for Lock<'a, B> {
+    type Output = MutexGuard<'a, B>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        let line = &this.inner.line;
+        if line.gives_way(this.place) {
+            // It must not sleep: the runtime could be idle, and a paused clock go on.
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        // An unlock may happen before the operation is in the line; check again.
+        for waits in [false, true] {
+            if waits {
+                line.wait(&mut this.place, cx.waker());
+                this.inner.register_line();
+            }
+            if let Some(guard) = this.inner.backend.try_lock() {
+                if line.begin(this.place.take()) {
+                    this.inner.register_line();
+                }
+                return Poll::Ready(guard);
+            }
+        }
+        Poll::Pending
+    }
+}
+
+impl<B> Drop for Lock<'_, B> {
+    fn drop(&mut self) {
+        if let Some(place) = self.place {
+            self.inner.line.leave(place);
+        }
+    }
+}
+
+// Declare before the backend guard, initialize only after acquiring the lock. Nothing
+// else wakes those that wait for the lock.
+struct NotifyOnUnlock<'a, B> {
+    inner: &'a Inner<B>,
+    /// Whether an asynchronous operation held the lock, perhaps while it waited.
+    operation: bool,
+}
 
 impl<'a, B> NotifyOnUnlock<'a, B> {
     fn new(inner: &'a Inner<B>) -> Self {
         inner.turns.relay.active.fetch_add(1, Ordering::AcqRel);
-        Self(inner)
+        Self {
+            inner,
+            operation: false,
+        }
     }
 
     // Management operations poll the backend with their caller's waker, which a
     // backend that keeps one waker stores in place of the relay's. Registered
     // handles poll again once the operation ends, restoring the relay.
     fn management(inner: &'a Inner<B>) -> Self {
-        let notify = Self::new(inner);
+        let mut notify = Self::new(inner);
+        notify.operation = true;
         inner.turns.relay.notified.swap(true, Ordering::AcqRel);
         notify
     }
@@ -110,9 +184,10 @@ impl<'a, B> NotifyOnUnlock<'a, B> {
 
 impl<B> Drop for NotifyOnUnlock<'_, B> {
     fn drop(&mut self) {
-        self.0.turns.relay.active.fetch_sub(1, Ordering::AcqRel);
-        self.0.wake_all();
-        self.0.turns.relay.notify();
+        let relay = &self.inner.turns.relay;
+        relay.active.fetch_sub(1, Ordering::AcqRel);
+        self.inner.wake_all(self.operation);
+        relay.notify();
         free_woken_task();
     }
 }
@@ -167,6 +242,16 @@ impl<B> Drop for NotifyOnUnlock<'_, B> {
 /// registered handles when they end, because the backend may have kept the
 /// caller's waker instead of the relay's.
 ///
+/// Each of these operations holds the backend until it ends, and the others follow in the
+/// order in which they came. A task that runs one after another may take the backend
+/// again before the next one, or a handle that was woken, can run. If an operation came
+/// too late once, or a handle for a quarter of a millisecond, others let it go first the
+/// next time, for about as long as it has waited, but at most for four milliseconds. An
+/// operation can therefore be pending although nobody uses the backend. If the one that
+/// goes first does not come, for example because a `select!` no longer polls it, others
+/// wait less for it, or not at all, for some time. One whose thread always takes longer to
+/// poll it again can still wait long.
+///
 /// A task that never waits, such as a worker with many tasks to handle, can keep others
 /// that use the backend from running. On a multi-thread Tokio runtime, each time a thread
 /// has used shared backends 1,024 times, an idle thread can therefore take the task that
@@ -196,6 +281,8 @@ pub struct Shared<B: WireFormatBackend> {
     handle: Handle,
     codec: B::Codec,
     sink: VecDeque<Task<B::Compact>>,
+    // Since when others have had the lock whenever this handle came for it.
+    waits: Option<Instant>,
 }
 
 impl<B> Clone for Shared<B>
@@ -210,6 +297,7 @@ where
             inner,
             codec: self.codec.clone(),
             sink: Default::default(),
+            waits: None,
         }
     }
 }
@@ -227,20 +315,22 @@ where
             inner: Inner {
                 backend: Mutex::new(backend),
                 wakers: Default::default(),
+                line: Default::default(),
                 turns,
                 ended: AtomicBool::new(false),
             }
             .into(),
             codec,
             sink: VecDeque::new(),
+            waits: None,
         }
     }
 }
 
 // Workers build middleware synchronously when they start, while another handle
 // may hold the backend lock inside a poll. Park until it is released.
-fn lock_blocking<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    if let Some(guard) = mutex.try_lock() {
+fn lock_blocking<B>(inner: &Inner<B>) -> MutexGuard<'_, B> {
+    if let Some(guard) = inner.backend.try_lock() {
         return guard;
     }
     struct Unpark(std::thread::Thread);
@@ -251,7 +341,7 @@ fn lock_blocking<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     }
     let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
     let mut cx = Context::from_waker(&waker);
-    let mut lock = mutex.lock();
+    let mut lock = inner.lock();
     loop {
         if let Poll::Ready(guard) = Pin::new(&mut lock).poll(&mut cx) {
             return guard;
@@ -270,7 +360,7 @@ impl<B: WireFormatBackend> Shared<B> {
         turns.collect(&mut self.handle)?;
         let key = (self.handle.id(), operation);
         let _notify;
-        let mut guard = ready!(Self::poll_lock(&self.inner, key, cx));
+        let mut guard = ready!(Self::poll_lock(&self.inner, &mut self.waits, key, cx));
         _notify = NotifyOnUnlock::new(&self.inner);
         let sends = operation == Operation::SinkReady || !self.sink.is_empty();
         let purpose = if sends { Purpose::Send } else { Purpose::Flush };
@@ -298,21 +388,29 @@ impl<B: WireFormatBackend> Shared<B> {
 
     fn poll_lock<'a>(
         inner: &'a Inner<B>,
+        waits: &mut Option<Instant>,
         key: (usize, Operation),
         cx: &Context<'_>,
     ) -> Poll<MutexGuard<'a, B>> {
-        if let Some(guard) = inner.backend.try_lock() {
-            inner.wakers.remove(&key);
-            return Poll::Ready(guard);
+        let mut guard = inner.backend.try_lock();
+        if guard.is_none() {
+            Self::register_waker(inner, key, cx);
+            // An unlock may have happened before registration; check again.
+            guard = inner.backend.try_lock();
         }
-        Self::register_waker(inner, key, cx);
-        // An unlock may have happened before registration; check again.
-        if let Some(guard) = inner.backend.try_lock() {
-            inner.wakers.remove(&key);
-            Poll::Ready(guard)
-        } else {
-            Poll::Pending
+        let Some(guard) = guard else {
+            // Mostly it gets the lock soon, and nobody has to let it go first.
+            let since = *waits.get_or_insert_with(Instant::now);
+            if since.elapsed() >= PATIENCE {
+                inner.line.came_late(key.0, since);
+            }
+            return Poll::Pending;
+        };
+        inner.wakers.remove(&key);
+        if waits.take().is_some() {
+            inner.line.came(key.0);
         }
+        Poll::Ready(guard)
     }
 }
 
@@ -330,7 +428,7 @@ where
     ) -> Poll<Result<(), Self::Error>> {
         let key = (self.handle.id(), Operation::BackendReady);
         let _notify;
-        let mut guard = ready!(Self::poll_lock(&self.inner, key, cx));
+        let mut guard = ready!(Self::poll_lock(&self.inner, &mut self.waits, key, cx));
         _notify = NotifyOnUnlock::new(&self.inner);
         self.inner.turns.relay.register(key, cx);
         let waker = waker_ref(&self.inner.turns.wakers.backend);
@@ -344,7 +442,7 @@ where
     ) -> Poll<Option<Result<Self::Task, Self::Error>>> {
         let key = (self.handle.id(), Operation::BackendNext);
         let _notify;
-        let mut guard = ready!(Self::poll_lock(&self.inner, key, cx));
+        let mut guard = ready!(Self::poll_lock(&self.inner, &mut self.waits, key, cx));
         _notify = NotifyOnUnlock::new(&self.inner);
         if self.inner.ended.load(Ordering::Acquire) {
             return Poll::Ready(None);
@@ -368,7 +466,7 @@ where
     ) -> Poll<Result<(), Self::Error>> {
         let key = (self.handle.id(), Operation::BackendClose);
         let _notify;
-        let mut guard = ready!(Self::poll_lock(&self.inner, key, cx));
+        let mut guard = ready!(Self::poll_lock(&self.inner, &mut self.waits, key, cx));
         _notify = NotifyOnUnlock::new(&self.inner);
         self.inner.turns.relay.register(key, cx);
         let waker = waker_ref(&self.inner.turns.wakers.backend);
@@ -457,7 +555,7 @@ where
     }
     fn middleware(&mut self, worker: &mut WorkerContext) -> Self::Layer {
         let _notify;
-        let mut backend = lock_blocking(&self.inner.backend);
+        let mut backend = lock_blocking(&self.inner);
         _notify = NotifyOnUnlock::new(&self.inner);
         backend.middleware(worker)
     }
@@ -476,7 +574,7 @@ where
         task_id: &crate::task::task_id::TaskId,
     ) -> Result<Option<B::Task>, Self::Error> {
         let _notify;
-        let mut backend = self.inner.backend.lock().await;
+        let mut backend = self.inner.lock().await;
         _notify = NotifyOnUnlock::management(&self.inner);
         backend.fetch_by_id(task_id).await
     }
@@ -491,7 +589,7 @@ where
 {
     async fn update(&mut self, task: Self::Task) -> Result<(), Self::Error> {
         let _notify;
-        let mut backend = self.inner.backend.lock().await;
+        let mut backend = self.inner.lock().await;
         _notify = NotifyOnUnlock::management(&self.inner);
         backend.update(task).await
     }
@@ -510,7 +608,7 @@ where
         wait: std::time::Duration,
     ) -> Result<(), Self::Error> {
         let _notify;
-        let mut backend = self.inner.backend.lock().await;
+        let mut backend = self.inner.lock().await;
         _notify = NotifyOnUnlock::management(&self.inner);
         backend.reschedule(task, wait).await
     }
@@ -524,13 +622,13 @@ where
 {
     async fn vacuum(&mut self) -> Result<usize, Self::Error> {
         let _notify;
-        let mut backend = self.inner.backend.lock().await;
+        let mut backend = self.inner.lock().await;
         _notify = NotifyOnUnlock::management(&self.inner);
         backend.vacuum().await
     }
     async fn vacuum_before(&mut self, duration: Duration) -> Result<usize, Self::Error> {
         let _notify;
-        let mut backend = self.inner.backend.lock().await;
+        let mut backend = self.inner.lock().await;
         _notify = NotifyOnUnlock::management(&self.inner);
         backend.vacuum_before(duration).await
     }
@@ -544,7 +642,7 @@ where
 {
     async fn resume_by_id(&mut self, id: TaskId) -> Result<bool, Self::Error> {
         let _notify;
-        let mut backend = self.inner.backend.lock().await;
+        let mut backend = self.inner.lock().await;
         _notify = NotifyOnUnlock::management(&self.inner);
         backend.resume_by_id(id).await
     }
@@ -558,7 +656,7 @@ where
 {
     async fn resume_abandoned(&mut self) -> Result<usize, Self::Error> {
         let _notify;
-        let mut backend = self.inner.backend.lock().await;
+        let mut backend = self.inner.lock().await;
         _notify = NotifyOnUnlock::management(&self.inner);
         backend.resume_abandoned().await
     }
@@ -572,7 +670,7 @@ where
 {
     async fn register_worker(&mut self, worker_id: String) -> Result<(), Self::Error> {
         let _notify;
-        let mut backend = self.inner.backend.lock().await;
+        let mut backend = self.inner.lock().await;
         _notify = NotifyOnUnlock::management(&self.inner);
         backend.register_worker(worker_id).await
     }
@@ -593,7 +691,7 @@ where
         let task_ids: Vec<_> = task_ids.into_iter().collect();
         futures_util::stream::once(async move {
             let _notify;
-            let mut backend = inner.backend.lock().await;
+            let mut backend = inner.lock().await;
             _notify = NotifyOnUnlock::new(&inner);
             backend.wait_for(task_ids)
         })
@@ -605,7 +703,7 @@ where
         task_ids: impl IntoIterator<Item = TaskId> + Send,
     ) -> Result<Vec<TaskResult<Output>>, Self::Error> {
         let _notify;
-        let mut backend = self.inner.backend.lock().await;
+        let mut backend = self.inner.lock().await;
         _notify = NotifyOnUnlock::management(&self.inner);
         backend.check_status(task_ids).await
     }
@@ -620,6 +718,9 @@ impl<B: WireFormatBackend> Drop for Shared<B> {
         });
         for waker in wakers.into_iter().flatten() {
             waker.wake();
+        }
+        if self.waits.is_some() {
+            self.inner.line.came(self.handle.id());
         }
     }
 }
@@ -856,7 +957,9 @@ mod tests {
         let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
         // Stand in for another worker polling the backend while this one starts.
         let holder = std::thread::spawn(move || {
+            let _notify;
             let _guard = inner.backend.try_lock().unwrap();
+            _notify = NotifyOnUnlock::new(&inner);
             held.0.send(()).unwrap();
             release.1.recv().unwrap();
         });

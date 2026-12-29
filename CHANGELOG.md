@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- fix(core): flush a full sink when a handle waits for room ([#217](https://github.com/nanfeng-labs/miju/pull/217))
+- fix(core): let operations of a Shared backend take turns ([#216](https://github.com/nanfeng-labs/miju/pull/216))
 - fix(core): keep a busy task from starving others on a Shared backend ([#211](https://github.com/nanfeng-labs/miju/pull/211))
 - fix(core): limit the tasks a pipe moves and keep its results apart ([#210](https://github.com/nanfeng-labs/miju/pull/210))
 - fix(core): give each handle of a shared sink its own write result ([#209](https://github.com/nanfeng-labs/miju/pull/209))
@@ -104,6 +106,25 @@ these cases:
   flush.
 - `start_send` without a successful `poll_ready` can be refused, for example while
   the sink holds tasks of the source.
+
+**Upgrading: operations of a `Shared` backend take turns.** Operations such as
+`fetch_by_id`, `update` and `check_status` now go in the order in which they came,
+and let one that came too late go first. Check these cases:
+
+- An operation can be pending for up to 4 ms although nobody uses the backend.
+  `now_or_never` can then return `None`, so await the operation instead.
+- Many very short operations at the same time finish less work in all, as each of
+  them gets its turn.
+
+**Upgrading: a handle that waits for room flushes the sink.** A handle of a `Shared`
+backend or a `MemorySink` that gets no room for 100 ms now flushes the sink and asks
+again. Check these cases:
+
+- Waiting for readiness can write tasks, and return the error of tasks that the handle
+  sent before. Until now, only a flush or the turn of another handle did.
+- If the sink has no room for a whole batch, or needs longer than 100 ms to get ready, the
+  batch is written in several parts. If a part fails and the producer sends the whole
+  batch again, tasks can be stored twice.
 
 ## [0.3.0](https://github.com/nanfeng-labs/miju/releases/tag/v0.3.0)
 
