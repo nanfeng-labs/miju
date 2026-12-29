@@ -410,6 +410,36 @@ async fn the_backend_is_kept_for_those_that_came_too_late() {
     panic!("this machine is too busy for the test");
 }
 
+/// A producer that is late each time does not wait longer after it came in time.
+#[tokio::test]
+async fn the_backend_is_kept_again_after_a_handle_came_in_time() {
+    // A test that takes longer proves nothing, so it tries again.
+    let proven = (0..1_000).any(|_| {
+        let handle = database();
+        let mut quiet = Context::from_waker(noop_waker_ref());
+        (0..3).all(|_| {
+            let mut late = sending(&handle);
+            let [mut first, mut next] = [(); 2].map(|()| lookup(&handle));
+            assert!(first.poll().is_pending());
+            assert!(late.future.as_mut().poll(&mut quiet).is_pending());
+            std::thread::sleep(LATE);
+            assert!(late.future.as_mut().poll(&mut quiet).is_pending());
+            let start = Instant::now();
+            assert!(first.poll().is_ready());
+            let waits = next.poll().is_pending();
+            let came = late.future.as_mut().poll(&mut quiet).is_ready();
+            if start.elapsed() > Duration::from_micros(200) {
+                return false;
+            }
+            assert!(waits && came, "the lookup did not let it go again");
+            assert!(next.poll().is_pending());
+            assert!(next.poll().is_ready());
+            true
+        })
+    });
+    assert!(proven, "this machine is too busy for the test");
+}
+
 /// The thread of a task may always need longer than others to come. It gets more time if
 /// it has waited for some, but not each time, as nobody uses the backend meanwhile.
 #[tokio::test]
