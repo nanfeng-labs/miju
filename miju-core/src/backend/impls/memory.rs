@@ -42,7 +42,9 @@
 //! - [`Backend`]
 //! - [`WorkerContext`]
 use crate::backend::finalize::Ephemeral;
-use crate::backend::turn::{Handle, NotifyOnDrop, Operation, Purpose, Submission, Turns};
+use crate::backend::turn::{
+    Earlier, Handle, NotifyOnDrop, Operation, PassOn, Purpose, Submission, Turns, note_accepted,
+};
 use crate::backend::{Backend, BackendConfig, TryNewBackend};
 use crate::error::BoxDynError;
 use crate::{
@@ -241,6 +243,18 @@ type ArcMemorySink<Args> = Arc<
 /// stores it later, such a retry relies on that sink to deduplicate it. A handle
 /// that submits a duplicate of another handle's unflushed task gets the result of
 /// that task.
+///
+/// An error of the underlying sink during `start_send` can be about the new task alone, or
+/// about those before it. The sinks of this crate tell which, including through nested
+/// [`Shared`](crate::backend::ext::shared::Shared), [`Pipe`](crate::backend::ext::pipe::Pipe),
+/// and [`MemorySink`] layers, so keys of lost tasks are released and keys still held in a
+/// lower buffer are kept in doubt rather than released while a flush can still write them.
+/// With any other sink, or when a layer clones or drops tasks or leaves them in a lower buffer
+/// after a failure, nobody knows whether those unflushed tasks are stored in the end.
+/// Sending a task with one of their keys then returns an error, because it could be stored
+/// twice, until a flush of these tasks fails. If they are flushed without an error, use
+/// another key to send such a task again. To avoid this, a sink should report errors of
+/// earlier tasks, and as far as possible all others, when it is polled.
 pub struct MemorySink<Args> {
     pub(super) inner: ArcMemorySink<Args>,
     turns: Arc<Turns>,
@@ -256,7 +270,8 @@ fn sink_is_busy() -> MemoryStorageError {
 
 fn duplicate_not_stored() -> MemoryStorageError {
     MemoryStorageError::Other(
-        "The task submitted earlier with the same idempotency key was not stored".into(),
+        "It is not certain that the task submitted earlier with the same idempotency key was stored"
+            .into(),
     )
 }
 
@@ -290,10 +305,12 @@ impl<Args> MemorySink<Args> {
         operation: Operation,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), MemoryStorageError>> {
+        let mut meaning = PassOn::default();
         let closes = operation == Operation::SinkClose;
         // Closing goes on after an earlier error and reports it at the end.
         if !closes {
-            self.turns.collect::<MemoryStorageError>(&mut self.handle)?;
+            let collected = self.turns.collect::<MemoryStorageError>(&mut self.handle);
+            collected.inspect_err(|_| meaning.note())?;
         }
         // Keeps a send that was promised readiness from finding the sink locked.
         let permit = if closes {
@@ -327,7 +344,7 @@ impl<Args> MemorySink<Args> {
             _ => Purpose::Send,
         };
         let turns = &self.turns;
-        turns.poll(&mut self.handle, operation, cx, |handle, cx| {
+        let result = turns.poll(&mut self.handle, operation, cx, |handle, cx| {
             if !ready!(turns.poll_turn(handle, purpose, |cx| sink.poll_flush_unpin(cx), cx))? {
                 return Poll::Ready(Ok(()));
             }
@@ -352,7 +369,15 @@ impl<Args> MemorySink<Args> {
                     result
                 }
             })
-        })
+        });
+        if matches!(result, Poll::Ready(Err(_))) {
+            if operation == Operation::SinkReady {
+                meaning.note_poll();
+            } else {
+                meaning.note();
+            }
+        }
+        result
     }
 }
 
@@ -394,7 +419,8 @@ impl<Args> Sink<Task<Args>> for MemorySink<Args> {
         this.poll_sink(Operation::SinkReady, cx)
     }
 
-    fn start_send(self: Pin<&mut Self>, mut item: Task<Args>) -> Result<(), Self::Error> {
+    fn start_send(self: Pin<&mut Self>, item: Task<Args>) -> Result<(), Self::Error> {
+        let (mut meaning, mut item) = (PassOn::default(), item);
         let this = self.get_mut();
         let promised = this.ready.is_some();
         let permit = this
@@ -402,13 +428,25 @@ impl<Args> Sink<Task<Args>> for MemorySink<Args> {
             .take()
             .or_else(|| this.readiness.try_lock_owned());
         let (turns, handle) = (&this.turns, &mut this.handle);
+        let incoming_id = item.send_id();
         let mut reservation = None;
         if let Some(key) = item.idempotency_key() {
             let permit = permit.is_some();
-            match turns.reserve_key(handle, key, permit, promised, duplicate_not_stored)? {
+            let submission = turns.reserve_key(
+                handle,
+                key,
+                incoming_id,
+                permit,
+                promised,
+                duplicate_not_stored,
+            );
+            match submission.inspect_err(|_| meaning.note())? {
                 Submission::New(reserved) => reservation = Some(reserved),
                 Submission::Duplicate => return Ok(()),
-                Submission::Refused => return Err(sink_is_busy()),
+                Submission::Refused => {
+                    meaning.0 = Earlier::Unaffected(incoming_id);
+                    return Err(sink_is_busy());
+                }
             }
         }
 
@@ -418,15 +456,31 @@ impl<Args> Sink<Task<Args>> for MemorySink<Args> {
                 .task_id(TaskId::from_string(RandomId::default()));
             item = task.build();
         }
+        let send_id = item.ensure_send_id();
 
         let _notify = NotifyOnDrop::new(&turns.relay);
         if let Some(mut sink) = permit.as_ref().and_then(|_| this.inner.try_lock()) {
-            turns.collect::<MemoryStorageError>(handle)?;
+            let collected = turns.collect::<MemoryStorageError>(handle);
+            collected.inspect_err(|_| meaning.note())?;
             // Without readiness, or after a close, it can be another handle's turn.
             if turns.may_send(handle, promised) {
-                return turns.send(handle, reservation, || sink.start_send_unpin(item));
+                let result = turns.send(handle, reservation, Some(send_id), false, || {
+                    sink.start_send_unpin(item)
+                });
+                match result {
+                    Ok(sent) => {
+                        let id = (!sent.tainted).then_some(send_id);
+                        note_accepted(id, sent.already_stored);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        meaning.note();
+                        return Err(err);
+                    }
+                }
             }
         }
+        meaning.0 = Earlier::Unaffected(Some(send_id));
         Err(sink_is_busy())
     }
 

@@ -6,7 +6,11 @@ use std::{
 use futures_sink::Sink;
 use futures_util::SinkExt;
 
-use crate::{backend::*, task::Task, worker::context::WorkerContext};
+use crate::{
+    backend::{turn::with_error, *},
+    task::Task,
+    worker::context::WorkerContext,
+};
 
 /// A backend wrapper that wakes the worker when a task is pushed.
 ///
@@ -122,7 +126,7 @@ where
         let this = self.get_mut();
         this.backend.start_send_unpin(item)?;
         this.unflushed = true;
-        this.wake();
+        with_error(|| this.wake());
         Ok(())
     }
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -131,12 +135,12 @@ where
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
         let result = this.backend.poll_flush_unpin(cx);
-        this.flushed(result)
+        with_error(|| this.flushed(result))
     }
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
         let result = this.backend.poll_close_unpin(cx);
-        this.flushed(result)
+        with_error(|| this.flushed(result))
     }
 }
 

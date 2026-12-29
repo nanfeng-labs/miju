@@ -6,9 +6,11 @@
 //! result for that handle, so one that is idle or cancelled holds up nobody.
 
 use std::{
-    cell::Cell,
-    collections::HashMap,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet, HashMap},
     error::Error,
+    num::NonZeroU64,
+    ops::Bound,
     panic::{RefUnwindSafe, UnwindSafe},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -633,6 +635,7 @@ pub(super) fn flush_for_room<T>(flush: impl FnOnce() -> T) -> (T, bool) {
         }
     }
     let _reset = Reset(FOR_ROOM.replace(Some(false)));
+    note_earlier(Earlier::Unknown);
     (flush(), FOR_ROOM.get() == Some(true))
 }
 
@@ -644,6 +647,221 @@ pub(super) fn is_for_room() -> bool {
 /// Notes that this layer leaves such a flush to its own users.
 pub(super) fn give_way() {
     FOR_ROOM.set(Some(true));
+}
+
+/// What an error of a sink that was asked to accept a task means for the tasks that it has
+/// accepted before.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum Earlier {
+    /// The sink does not say, so they can be lost, stored or still in the sink.
+    #[default]
+    Unknown,
+    /// Nothing, the error is only about the new task with this send id.
+    Unaffected(Option<NonZeroU64>),
+    /// Exact fates reported by lower `Turns` layers.
+    Report(Report),
+}
+
+/// Exact per-task fates carried alongside an error from lower `Turns` layers.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct Report {
+    /// Tasks whose write failed and that were definitely not kept in a lower buffer.
+    pub(super) lost: Vec<NonZeroU64>,
+    /// Tasks still held in a lower layer's buffer, waiting for a later write.
+    pub(super) kept: Vec<NonZeroU64>,
+    /// Tasks whose fate is uncertain (neither safely retried nor assumed stored).
+    pub(super) doubt: Vec<NonZeroU64>,
+    /// Other tasks not named above may also be uncertain.
+    pub(super) doubt_others: bool,
+    /// This report passed through a layer that identifies tasks via thread-local probe (`Pipe`).
+    pub(super) from_tls: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SendProbe {
+    id: Option<NonZeroU64>,
+    accepted: usize,
+    matched: bool,
+    already_stored: bool,
+    /// An inner `Turns` layer saw a mismatch, multiple accepts, or an earlier-id duplicate.
+    tainted: bool,
+}
+
+thread_local! {
+    /// Belongs to the last error. A [`Sink`] has no other way to tell, and layers between
+    /// this one and the next can change the error.
+    static EARLIER: RefCell<Earlier> = const { RefCell::new(Earlier::Unknown) };
+    /// Tracks whether an inner `start_send` accepted the exact task sent by the outer layer.
+    static SEND_PROBE: Cell<SendProbe> = const { Cell::new(SendProbe {
+        id: None,
+        accepted: 0,
+        matched: false,
+        already_stored: false,
+        tainted: false,
+    }) };
+}
+
+/// Call this with the meaning of an error. Not every sink does, so also call it with
+/// [`Earlier::Unknown`] before asking one.
+pub(super) fn note_earlier(earlier: Earlier) {
+    EARLIER.with(|cell| *cell.borrow_mut() = earlier);
+}
+
+pub(super) fn take_earlier() -> Earlier {
+    EARLIER.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+pub(super) fn clone_earlier() -> Earlier {
+    EARLIER.with(|cell| cell.borrow().clone())
+}
+
+pub(super) fn current_send_id() -> Option<NonZeroU64> {
+    SEND_PROBE.get().id
+}
+
+pub(super) fn note_accepted(id: Option<NonZeroU64>, already_stored: bool) {
+    let mut probe = SEND_PROBE.get();
+    probe.accepted += 1;
+    let matched = probe.id.is_some() && probe.id == id;
+    probe.matched = matched;
+    if probe.accepted > 1 || !matched {
+        probe.tainted = true;
+    }
+    probe.already_stored |= already_stored;
+    SEND_PROBE.set(probe);
+}
+
+pub(super) fn note_accepted_tls(already_stored: bool) -> Option<NonZeroU64> {
+    let mut probe = SEND_PROBE.get();
+    let id = probe.id;
+    probe.accepted += 1;
+    let matched = id.is_some();
+    probe.matched = matched;
+    if probe.accepted > 1 || !matched {
+        probe.tainted = true;
+    }
+    probe.already_stored |= already_stored;
+    SEND_PROBE.set(probe);
+    id
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Sent {
+    /// Whether the outer layer may treat `send_id` as directly tracked through this layer.
+    pub(super) tainted: bool,
+    pub(super) already_stored: bool,
+}
+
+struct ProbeGuard(SendProbe);
+
+impl ProbeGuard {
+    fn new(id: Option<NonZeroU64>) -> Self {
+        let prev = SEND_PROBE.replace(SendProbe {
+            id,
+            accepted: 0,
+            matched: false,
+            already_stored: false,
+            tainted: false,
+        });
+        Self(prev)
+    }
+}
+
+fn probe_result() -> (bool, bool, bool) {
+    let probe = SEND_PROBE.get();
+    let direct = probe.accepted == 1 && probe.matched && !probe.tainted;
+    (direct, probe.already_stored, probe.tainted)
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        SEND_PROBE.set(self.0);
+    }
+}
+
+/// Passes the meaning of an error on to whoever called an operation of a sink.
+///
+/// Declare it before everything that the operation drops. That can be a task or a waker,
+/// which may use other sinks, and must not change what the error means.
+#[derive(Debug, Default)]
+pub(super) struct PassOn(pub(super) Earlier);
+
+impl PassOn {
+    /// Call this as soon as there is an error.
+    pub(super) fn note(&mut self) {
+        self.0 = clone_earlier();
+    }
+
+    /// The same for a failure from polling readiness of a `Turns` layer, so an outer
+    /// layer's `poll_flush` does not mistake `Unknown` for all of its tasks being lost.
+    pub(super) fn note_poll(&mut self) {
+        self.note();
+        if matches!(self.0, Earlier::Unknown) {
+            self.0 = Earlier::Report(Report {
+                doubt_others: true,
+                ..Report::default()
+            });
+        }
+    }
+
+    /// The same, but these tasks still wait in a `Shared` buffer. If `is_poll_error` is true,
+    /// an `Unknown` or `Unaffected` error came from polling/draining rather than the caller's
+    /// immediate `start_send`.
+    #[cfg(feature = "shared")]
+    pub(super) fn note_with<A>(
+        &mut self,
+        waiting: &std::collections::VecDeque<crate::task::Task<A>>,
+        is_poll_error: bool,
+    ) {
+        self.note();
+        let waiting_ids: Vec<NonZeroU64> = waiting
+            .iter()
+            .filter_map(crate::task::Task::send_id)
+            .collect();
+        let has_untracked = waiting.len() != waiting_ids.len();
+        match &mut self.0 {
+            Earlier::Report(report) => {
+                report.kept.extend(waiting_ids);
+                report.doubt_others |= has_untracked;
+            }
+            Earlier::Unknown if !waiting.is_empty() || is_poll_error => {
+                self.0 = Earlier::Report(Report {
+                    kept: waiting_ids,
+                    doubt_others: true,
+                    ..Report::default()
+                });
+            }
+            Earlier::Unaffected(_) if is_poll_error => {
+                self.0 = Earlier::Report(Report {
+                    kept: waiting_ids,
+                    doubt_others: true,
+                    ..Report::default()
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for PassOn {
+    fn drop(&mut self) {
+        note_earlier(std::mem::take(&mut self.0));
+    }
+}
+
+/// Runs code of a user, who gets an error before whoever called the sink does. It may use
+/// other sinks, which must not change what the error or send probe means.
+pub(super) fn with_error<T>(use_it: impl FnOnce() -> T) -> T {
+    struct RestoreProbe(SendProbe);
+    impl Drop for RestoreProbe {
+        fn drop(&mut self) {
+            SEND_PROBE.set(self.0);
+        }
+    }
+    let mut meaning = PassOn::default();
+    meaning.note();
+    let _probe = RestoreProbe(SEND_PROBE.get());
+    use_it()
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -680,17 +898,54 @@ struct State {
     /// Another handle waits for the owner's flush, so the owner sends nothing
     /// more before that flush is complete.
     awaited: bool,
-    /// Results that a handle has not collected yet.
-    settled: HashMap<usize, Result<(), BoxDynError>>,
+    /// Results that a handle has not collected yet, an error with what it means for the
+    /// tasks of that handle.
+    settled: HashMap<usize, Result<(), (BoxDynError, Earlier)>>,
     /// How many duplicates a handle still needs the result of. They are resolved
     /// before the handle can send, so it does not own the sink at that time.
     following: HashMap<usize, usize>,
-    /// Idempotency keys of submitted tasks. While the result of a task is open,
-    /// its key has the handles that submitted a duplicate, each with the error
-    /// it gets if the task is not stored.
-    keys: HashMap<String, Option<Vec<(usize, BoxDynError)>>>,
-    /// The keys of the owner's unflushed tasks.
-    unflushed: Vec<String>,
+    /// Idempotency keys of submitted tasks.
+    keys: HashMap<String, Submitted>,
+    /// Monotonic sequence number for tasks sent by the current owner.
+    next_seq: u64,
+    /// Tracked tasks sent by the owner since the last flush.
+    sent: HashMap<NonZeroU64, SentInfo>,
+    /// Whether any task sent by the owner since the last flush had no send id.
+    has_untracked: bool,
+    /// Whether any task sent by the owner since the last flush was accepted indirectly.
+    has_indirect: bool,
+    /// The keys of the owner's unflushed tasks, ordered by send sequence.
+    unflushed: BTreeMap<u64, UnflushedKey>,
+    /// Highest sequence already marked `InDoubt` by `mark_all_in_doubt`.
+    all_in_doubt_up_to: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SentInfo {
+    seq: u64,
+    direct: bool,
+    from_tls: bool,
+}
+
+#[derive(Debug)]
+struct UnflushedKey {
+    id: NonZeroU64,
+    key: String,
+    direct: bool,
+    already_stored: bool,
+}
+
+/// What is known about the task of a key.
+#[derive(Debug)]
+enum Submitted {
+    /// Its result is open. These handles submitted a duplicate, each with its optional send id
+    /// and the error it gets if the task is not stored.
+    Open(Vec<(usize, Option<NonZeroU64>, BoxDynError)>),
+    Stored,
+    /// The sink did not accept a later task, and did not say whether it has lost this one.
+    /// Another one with this key could be stored twice, and a duplicate never. A flush that
+    /// fails releases the key, but one that succeeds does not tell more.
+    InDoubt,
 }
 
 /// When to flush a sink without room.
@@ -791,7 +1046,8 @@ impl State {
         handle.due = self.following.contains_key(&handle.id);
         handle.failed = result.is_err();
         handle.written = result.is_ok() && !handle.due;
-        result.map_err(|error| {
+        result.map_err(|(error, earlier)| {
+            note_earlier(earlier);
             let error = error.downcast::<E>();
             *error.expect("the handles of a sink share its error type")
         })
@@ -799,15 +1055,19 @@ impl State {
 
     /// Records the result of a flush that covered everything in the sink. An
     /// error is left for a handle that has not collected its last one.
-    fn settle(&mut self, handle: usize, result: Result<(), BoxDynError>) {
+    fn settle(&mut self, handle: usize, result: Result<(), (BoxDynError, Earlier)>) {
         let settled = self.settled.entry(handle).or_insert(Ok(()));
         if settled.is_ok() {
             *settled = result;
         }
     }
 
-    fn settle_duplicates(&mut self, duplicates: Vec<(usize, BoxDynError)>, stored: bool) {
-        for (handle, error) in duplicates {
+    fn settle_duplicates(
+        &mut self,
+        duplicates: Vec<(usize, Option<NonZeroU64>, BoxDynError)>,
+        stored: bool,
+    ) {
+        for (handle, send_id, error) in duplicates {
             // The entry of a dropped handle is gone.
             let Some(open) = self.following.get_mut(&handle) else {
                 continue;
@@ -816,30 +1076,168 @@ impl State {
             if *open == 0 {
                 self.following.remove(&handle);
             }
-            self.settle(handle, if stored { Ok(()) } else { Err(error) });
+            let lost = Earlier::Report(Report {
+                lost: send_id.into_iter().collect(),
+                doubt_others: send_id.is_none(),
+                ..Report::default()
+            });
+            self.settle(handle, if stored { Ok(()) } else { Err((error, lost)) });
         }
     }
 
     /// Makes the key of a task that is not stored available again.
     fn release_key(&mut self, key: &str) {
-        let duplicates = self.keys.remove(key).flatten().unwrap_or_default();
-        self.settle_duplicates(duplicates, false);
+        if let Some(Submitted::Open(duplicates)) = self.keys.remove(key) {
+            self.settle_duplicates(duplicates, false);
+        }
     }
 
     fn release_keys(&mut self) {
-        for key in std::mem::take(&mut self.unflushed) {
-            self.release_key(&key);
+        for (_, entry) in std::mem::take(&mut self.unflushed) {
+            if entry.already_stored {
+                self.settle_key(&entry.key, Submitted::Stored);
+            } else {
+                self.release_key(&entry.key);
+            }
         }
+    }
+
+    /// Ends the wait for the result of the task with this key, which is not released.
+    /// Returns whether somebody still waited.
+    fn settle_key(&mut self, key: &str, result: Submitted) -> bool {
+        let stored = matches!(result, Submitted::Stored);
+        let Some(submitted @ Submitted::Open(_)) = self.keys.get_mut(key) else {
+            return false;
+        };
+        if let Submitted::Open(duplicates) = std::mem::replace(submitted, result) {
+            self.settle_duplicates(duplicates, stored);
+        }
+        true
     }
 
     fn keep_keys(&mut self) {
-        for key in std::mem::take(&mut self.unflushed) {
-            let duplicates = self.keys.get_mut(&key).and_then(Option::take);
-            self.settle_duplicates(duplicates.unwrap_or_default(), true);
+        for (_, entry) in std::mem::take(&mut self.unflushed) {
+            self.settle_key(&entry.key, Submitted::Stored);
         }
     }
 
-    fn flushed(&mut self, failed: bool) {
+    fn mark_all_in_doubt(&mut self) {
+        let keys: Vec<String> = match self.all_in_doubt_up_to {
+            Some(after) => self
+                .unflushed
+                .range((Bound::Excluded(after), Bound::Unbounded))
+                .filter(|(_, entry)| !entry.already_stored)
+                .map(|(_, entry)| entry.key.clone())
+                .collect(),
+            None => self
+                .unflushed
+                .values()
+                .filter(|entry| !entry.already_stored)
+                .map(|entry| entry.key.clone())
+                .collect(),
+        };
+        for key in keys {
+            self.settle_key(&key, Submitted::InDoubt);
+        }
+        self.all_in_doubt_up_to = self.unflushed.keys().next_back().copied();
+    }
+
+    /// The sink did not accept a task of the owner.
+    fn refused(&mut self, refused_id: Option<NonZeroU64>, earlier: Earlier) {
+        match earlier {
+            Earlier::Unaffected(id) if id.is_some() && id == refused_id => {}
+            Earlier::Report(mut report) if !(report.from_tls && self.has_indirect) => {
+                let relevant = report
+                    .lost
+                    .iter()
+                    .chain(&report.kept)
+                    .chain(&report.doubt)
+                    .any(|id| self.sent.contains_key(id));
+                if !relevant && !report.doubt_others {
+                    self.mark_all_in_doubt();
+                    return;
+                }
+                let mut first_lost_seq: Option<u64> = None;
+                for id in &report.lost {
+                    if let Some(info) = self.sent.remove(id) {
+                        first_lost_seq =
+                            Some(first_lost_seq.map_or(info.seq, |first| first.min(info.seq)));
+                        if let Some(entry) = self.unflushed.remove(&info.seq) {
+                            if entry.already_stored {
+                                self.settle_key(&entry.key, Submitted::Stored);
+                            } else {
+                                self.release_key(&entry.key);
+                            }
+                        }
+                    }
+                }
+                let kept: BTreeSet<NonZeroU64> = report.kept.iter().copied().collect();
+                let mut to_doubt = Vec::new();
+                for id in &report.doubt {
+                    if !kept.contains(id) {
+                        if let Some(info) = self.sent.get(id) {
+                            if let Some(entry) = self.unflushed.get(&info.seq) {
+                                if !entry.already_stored {
+                                    to_doubt.push(entry.key.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if report.doubt_others || self.has_untracked {
+                    let start = match self.all_in_doubt_up_to {
+                        Some(after) => self
+                            .unflushed
+                            .range((Bound::Excluded(after), Bound::Unbounded)),
+                        None => self.unflushed.range(..),
+                    };
+                    let mut saw_kept = false;
+                    let mut new_up_to = self.all_in_doubt_up_to;
+                    for (&seq, entry) in start {
+                        if kept.contains(&entry.id) {
+                            saw_kept = true;
+                        } else {
+                            if !entry.already_stored {
+                                to_doubt.push(entry.key.clone());
+                            }
+                            if !saw_kept {
+                                new_up_to = Some(seq);
+                            }
+                        }
+                    }
+                    self.all_in_doubt_up_to = new_up_to;
+                } else {
+                    if self.has_indirect {
+                        for (id, info) in &self.sent {
+                            if !info.direct && !kept.contains(id) {
+                                report.doubt.push(*id);
+                            }
+                        }
+                        for entry in self.unflushed.values() {
+                            if !entry.direct && !kept.contains(&entry.id) && !entry.already_stored {
+                                to_doubt.push(entry.key.clone());
+                            }
+                        }
+                        note_earlier(Earlier::Report(report));
+                    }
+                    if let Some(first) = first_lost_seq {
+                        for (_, entry) in self.unflushed.range(first..) {
+                            if !kept.contains(&entry.id) && !entry.already_stored {
+                                to_doubt.push(entry.key.clone());
+                            }
+                        }
+                    }
+                }
+                for key in to_doubt {
+                    self.settle_key(&key, Submitted::InDoubt);
+                }
+            }
+            _ => self.mark_all_in_doubt(),
+        }
+    }
+
+    /// Returns what it means for the tasks of the owner if it `failed`.
+    fn flushed(&mut self, failed: bool) -> Earlier {
         self.is_empty = !failed;
         self.has_failed = failed;
         self.is_slow = false;
@@ -852,10 +1250,110 @@ impl State {
             _ => Owner::Free,
         };
         self.awaited = false;
-        if failed {
-            self.release_keys();
-        } else {
+        let sent = std::mem::take(&mut self.sent);
+        let has_untracked = std::mem::take(&mut self.has_untracked);
+        let has_indirect = std::mem::take(&mut self.has_indirect);
+        self.all_in_doubt_up_to = None;
+        if !failed {
             self.keep_keys();
+            note_earlier(Earlier::Unknown);
+            return Earlier::Unknown;
+        }
+        let lower = take_earlier();
+        if let Earlier::Report(ref report) = lower {
+            if !report.kept.is_empty() {
+                let kept: BTreeSet<NonZeroU64> = report.kept.iter().copied().collect();
+                let mut remaining = BTreeMap::new();
+                for (seq, entry) in std::mem::take(&mut self.unflushed) {
+                    if entry.already_stored {
+                        self.settle_key(&entry.key, Submitted::Stored);
+                    } else if kept.contains(&entry.id) {
+                        self.settle_key(&entry.key, Submitted::InDoubt);
+                        remaining.insert(seq, entry);
+                    } else {
+                        self.release_key(&entry.key);
+                    }
+                }
+                self.unflushed = remaining;
+            } else {
+                self.release_keys();
+            }
+        } else {
+            self.release_keys();
+        }
+        let from_tls = sent.values().any(|info| info.from_tls);
+        match lower {
+            Earlier::Unknown | Earlier::Unaffected(_) => {
+                if sent.is_empty() {
+                    return Earlier::Report(Report {
+                        doubt_others: true,
+                        ..Report::default()
+                    });
+                }
+                Earlier::Report(Report {
+                    lost: sent.keys().copied().collect(),
+                    doubt_others: has_untracked,
+                    from_tls,
+                    ..Report::default()
+                })
+            }
+            Earlier::Report(report) => {
+                if report.from_tls && has_indirect {
+                    return Earlier::Report(Report {
+                        doubt_others: true,
+                        ..Report::default()
+                    });
+                }
+                let relevant = report
+                    .lost
+                    .iter()
+                    .chain(&report.kept)
+                    .chain(&report.doubt)
+                    .any(|id| sent.contains_key(id));
+                if !relevant {
+                    return Earlier::Report(Report {
+                        doubt: sent.keys().copied().collect(),
+                        doubt_others: true,
+                        from_tls,
+                        ..Report::default()
+                    });
+                }
+                let mut lost = Vec::new();
+                let mut lost_set = BTreeSet::new();
+                let mut first_lost_seq: Option<u64> = None;
+                for id in report.lost {
+                    if let Some(info) = sent.get(&id) {
+                        if lost_set.insert(id) {
+                            lost.push(id);
+                            first_lost_seq =
+                                Some(first_lost_seq.map_or(info.seq, |first| first.min(info.seq)));
+                        }
+                    }
+                }
+                // Tasks kept in a lower layer's buffer become leftover whose result is discarded.
+                let mut doubt_set = BTreeSet::new();
+                for id in report.doubt.into_iter().chain(report.kept) {
+                    if sent.contains_key(&id) && !lost_set.contains(&id) {
+                        doubt_set.insert(id);
+                    }
+                }
+                for (id, info) in &sent {
+                    if !lost_set.contains(id)
+                        && (report.doubt_others
+                            || !info.direct
+                            || first_lost_seq.is_some_and(|first| info.seq > first))
+                    {
+                        doubt_set.insert(*id);
+                    }
+                }
+                Earlier::Report(Report {
+                    lost,
+                    kept: Vec::new(),
+                    doubt: doubt_set.into_iter().collect(),
+                    doubt_others: report.doubt_others || has_untracked,
+                    from_tls,
+                })
+            }
         }
     }
 }
@@ -1040,6 +1538,7 @@ impl Turns {
                 Owner::Handle(_) | Owner::Dropped | Owner::Leftover | Owner::Room => {}
             }
             drop(state);
+            note_earlier(Earlier::Unknown);
             let Poll::Ready(result) = flush(cx) else {
                 let mut state = lock(&self.state);
                 if owner == Owner::Room {
@@ -1062,15 +1561,15 @@ impl Turns {
                 Owner::Handle(id) => {
                     let mut state = lock(&self.state);
                     let dropped = state.owner != owner;
-                    state.flushed(result.is_err());
+                    let lost = state.flushed(result.is_err());
                     if !dropped {
-                        state.settle(id, result.map_err(Into::into));
+                        state.settle(id, result.map_err(|error| (error.into(), lost)));
                     }
                     self.release();
                 }
                 Owner::Dropped | Owner::Leftover | Owner::Room | Owner::Free => {
                     let mut state = lock(&self.state);
-                    state.flushed(result.is_err());
+                    let lost = state.flushed(result.is_err());
                     if owner == Owner::Room {
                         state.be_patient();
                     }
@@ -1079,6 +1578,9 @@ impl Turns {
                     if owner == Owner::Leftover && idle && handle.failed {
                         // It retried what its own failed flush left in the sink.
                         handle.failed = result.is_err();
+                        if handle.failed {
+                            note_earlier(lost);
+                        }
                         self.relay.leave_line(handle);
                         return Poll::Ready(result.map(|()| false));
                     }
@@ -1151,6 +1653,7 @@ impl Turns {
         S: Sink<T, Error: Error + Send + Sync + 'static> + Unpin + ?Sized,
     {
         loop {
+            note_earlier(Earlier::Unknown);
             let answer = sink.poll_ready_unpin(cx);
             handle.asked_for_room();
             lock(&self.state).has_room = matches!(answer, Poll::Ready(Ok(())));
@@ -1194,13 +1697,16 @@ impl Turns {
         }
     }
 
-    /// Sends a task of `handle`, whose turn it is, with the key reserved for it.
+    /// Sends a task of `handle`, whose turn it is, with the key reserved for it. If the sink
+    /// does not accept it, the error can also be that of earlier tasks.
     pub(super) fn send<E>(
         &self,
         handle: &mut Handle,
         reservation: Option<Reservation<'_>>,
+        send_id: Option<NonZeroU64>,
+        from_tls: bool,
         send: impl FnOnce() -> Result<(), E>,
-    ) -> Result<(), E> {
+    ) -> Result<Sent, E> {
         // Even if the sink refuses this task, it may hold earlier ones.
         {
             let mut state = lock(&self.state);
@@ -1211,15 +1717,62 @@ impl Turns {
         handle.due = true;
         handle.written = false;
         self.relay.leave_line(handle);
-        send()?;
-        if let Some(key) = reservation.and_then(|mut reserved| reserved.key.take()) {
-            let mut state = lock(&self.state);
-            if matches!(state.keys.get(&key), Some(Some(duplicates)) if !duplicates.is_empty()) {
-                self.release();
-            }
-            state.unflushed.push(key);
+        note_earlier(Earlier::Unknown);
+        let probe = ProbeGuard::new(send_id);
+        let result = send();
+        let (direct, already_stored, tainted) = probe_result();
+        drop(probe);
+        let mut state = lock(&self.state);
+        if let Err(err) = result {
+            state.refused(send_id, clone_earlier());
+            // Others may have got the result of a duplicate.
+            self.release();
+            drop(state);
+            return Err(err);
         }
-        Ok(())
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        if let Some(id) = send_id {
+            state.sent.insert(
+                id,
+                SentInfo {
+                    seq,
+                    direct,
+                    from_tls,
+                },
+            );
+            if !direct {
+                state.has_indirect = true;
+            }
+            if let Some(key) = reservation.and_then(|mut reserved| reserved.key.take()) {
+                if matches!(state.keys.get(&key), Some(Submitted::Open(duplicates)) if !duplicates.is_empty())
+                {
+                    self.release();
+                }
+                state.unflushed.insert(
+                    seq,
+                    UnflushedKey {
+                        id,
+                        key,
+                        direct,
+                        already_stored,
+                    },
+                );
+            }
+        } else {
+            state.has_untracked = true;
+            if let Some(key) = reservation.and_then(|mut reserved| reserved.key.take()) {
+                if matches!(state.keys.get(&key), Some(Submitted::Open(duplicates)) if !duplicates.is_empty())
+                {
+                    self.release();
+                }
+            }
+        }
+        note_earlier(Earlier::Unknown);
+        Ok(Sent {
+            tainted,
+            already_stored,
+        })
     }
 
     /// Records the result of the flush that `handle` made in its turn, and
@@ -1227,7 +1780,7 @@ impl Turns {
     pub(super) fn finish<E>(&self, handle: &mut Handle, result: Result<(), E>) -> Result<(), E> {
         let mut state = lock(&self.state);
         let owner = state.is_owner(handle);
-        state.flushed(result.is_err());
+        let lost = state.flushed(result.is_err());
         drop(state);
         self.release();
         self.relay.leave_line(handle);
@@ -1236,6 +1789,9 @@ impl Turns {
         let concerned = owner || handle.failed;
         handle.due = false;
         handle.failed = concerned && result.is_err();
+        if handle.failed {
+            note_earlier(lost);
+        }
         if concerned { result } else { Ok(()) }
     }
 
@@ -1285,7 +1841,7 @@ impl Turns {
 impl Turns {
     /// Reserves the key of a task that `handle` is about to send, if it may send.
     /// If a task with this key was submitted before and its result is still open,
-    /// `handle` gets that result as well: `not_stored` if the task is lost.
+    /// `handle` gets that result as well: `not_stored` if the task is or may be lost.
     ///
     /// At most one handle at a time has the `permit`. For `promised`, see
     /// [`Self::may_send`].
@@ -1293,6 +1849,7 @@ impl Turns {
         &self,
         handle: &mut Handle,
         key: &str,
+        send_id: Option<NonZeroU64>,
         permit: bool,
         promised: bool,
         not_stored: impl FnOnce() -> E,
@@ -1307,15 +1864,28 @@ impl Turns {
         Ok(match keys.get_mut(key) {
             None if !may_send => Submission::Refused,
             None => {
-                keys.insert(key.to_owned(), Some(Vec::new()));
+                keys.insert(key.to_owned(), Submitted::Open(Vec::new()));
                 let key = Some(key.to_owned());
                 Submission::New(Reservation { turns: self, key })
             }
-            Some(duplicates) => {
-                if let (Some(duplicates), false) = (duplicates, owner) {
-                    duplicates.push((handle.id, not_stored().into()));
+            Some(Submitted::InDoubt) => {
+                note_earlier(Earlier::Unaffected(send_id));
+                return Err(not_stored());
+            }
+            Some(Submitted::Stored) => {
+                note_accepted(send_id, true);
+                Submission::Duplicate
+            }
+            Some(Submitted::Open(duplicates)) => {
+                if !owner {
+                    duplicates.push((handle.id, send_id, not_stored().into()));
                     *following.entry(handle.id).or_default() += 1;
                     handle.due = true;
+                    note_accepted(send_id, false);
+                } else {
+                    // The owner already holds this key under an earlier send id, so a later
+                    // failure report may name that id instead of `send_id`.
+                    note_accepted(None, false);
                 }
                 Submission::Duplicate
             }
@@ -1572,7 +2142,9 @@ mod tests {
         assert!(flush_for_room(|| flush(&mut idle)).0.is_pending());
         assert_eq!(flush(&mut idle), Poll::Ready(true), "somebody asked for it");
 
-        let sent = turns.send(&mut sends, None, || Ok::<_, std::fmt::Error>(()));
+        let sent = turns.send(&mut sends, None, None, false, || {
+            Ok::<_, std::fmt::Error>(())
+        });
         sent.unwrap();
         assert!(!lock(&turns.state).has_room, "somebody has used it");
         assert_eq!(flush_for_room(|| flush(&mut idle)).0, Poll::Ready(false));
@@ -1615,7 +2187,7 @@ mod tests {
         let turns = Turns::default();
         let cx = &mut Context::from_waker(noop_waker_ref());
         let send = |handle: &mut Handle| {
-            let sent = turns.send(handle, None, || Ok::<_, std::fmt::Error>(()));
+            let sent = turns.send(handle, None, None, false, || Ok::<_, std::fmt::Error>(()));
             sent.unwrap();
         };
         // Whether the handle still has to use the sink.
@@ -1648,6 +2220,13 @@ mod tests {
         assert!(turn(&mut a, Purpose::Flush), "nobody has written that task");
         turns.finish(&mut a, Ok::<_, std::fmt::Error>(())).unwrap();
         assert!(turn(&mut a, Purpose::Flush));
+    }
+
+    /// The sink may have handled the error of another one before.
+    #[test]
+    fn a_flush_for_room_does_not_belong_to_an_earlier_error() {
+        note_earlier(Earlier::Unaffected(None));
+        assert_eq!(flush_for_room(clone_earlier).0, Earlier::Unknown);
     }
 
     #[test]

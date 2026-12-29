@@ -129,7 +129,14 @@
 //! [`FromRequest`]: crate::task::from_request::FromRequest
 //! [`IntoResponse`]: crate::task::into_response::IntoResponse
 
-use std::{fmt::Debug, ops::Deref, sync::Arc};
+use std::{
+    fmt::Debug,
+    ops::Deref,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use crate::{
     backend::queue::Queue,
@@ -163,12 +170,23 @@ pub(crate) mod waiting;
 
 /// Represents a task which will be executed
 /// Should be considered a single unit of work
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct Task<Args> {
     /// The argument task part
     pub args: Args,
     /// ExecutionContext of the task eg id, attempts and context
     ctx: Arc<ExecutionContext>,
+}
+
+impl<Args: Clone> Clone for Task<Args> {
+    fn clone(&self) -> Self {
+        // A cloned task can be sent more than once; do not track its send id.
+        self.ctx.send_id.store(0, Ordering::Relaxed);
+        Self {
+            args: self.args.clone(),
+            ctx: Arc::clone(&self.ctx),
+        }
+    }
 }
 
 /// Execution context of a `Task`
@@ -221,6 +239,10 @@ pub struct ExecutionContext {
     /// The task's place among the waiting ones of the pipe that moved it
     #[cfg_attr(feature = "serde", serde(skip))]
     place: Option<Place>,
+
+    /// Identifies one send of this task through a `MemorySink` or `Shared` handle (`0` = untracked).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    send_id: AtomicU64,
 }
 
 impl ExecutionContext {
@@ -368,6 +390,32 @@ impl<Args> Task<Args> {
             place.leave();
         }
     }
+
+    /// Returns the id of this send, if the task context is uniquely owned and tracked.
+    pub(crate) fn send_id(&self) -> Option<std::num::NonZeroU64> {
+        if Arc::strong_count(&self.ctx) != 1 {
+            return None;
+        }
+        std::num::NonZeroU64::new(self.ctx.send_id.load(Ordering::Relaxed))
+    }
+
+    /// Ensures this task has a unique send id, preserving an existing one from an outer layer.
+    pub(crate) fn ensure_send_id(&mut self) -> std::num::NonZeroU64 {
+        if Arc::strong_count(&self.ctx) != 1 {
+            let _ = Arc::make_mut(&mut self.ctx);
+        }
+        if let Some(id) = std::num::NonZeroU64::new(self.ctx.send_id.load(Ordering::Relaxed)) {
+            return id;
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = loop {
+            if let Some(id) = std::num::NonZeroU64::new(NEXT.fetch_add(1, Ordering::Relaxed)) {
+                break id;
+            }
+        };
+        self.ctx.send_id.store(id.get(), Ordering::Relaxed);
+        id
+    }
 }
 
 impl Default for ExecutionContext {
@@ -388,6 +436,7 @@ impl Default for ExecutionContext {
             queue: None,
             runs: Vec::new(),
             place: None,
+            send_id: AtomicU64::new(0),
         }
     }
 }
@@ -431,6 +480,7 @@ impl Clone for ExecutionContext {
             priority: self.priority,
             queue: self.queue.clone(),
             place: self.place.clone(),
+            send_id: AtomicU64::new(0),
         }
     }
 }
@@ -514,6 +564,7 @@ impl<Args> Task<Args> {
                 queue: ctx.queue,
                 runs: ctx.runs,
                 place: ctx.place,
+                send_id: AtomicU64::new(0),
             }),
         }
     }

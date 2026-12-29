@@ -144,8 +144,9 @@ use std::{
 };
 
 use crate::backend::turn::{
-    Handle, IdleEnd, NotifyOnDrop, Operation, PATIENCE, PausePolls, Purpose, Turns,
-    WRITES_PER_WAIT, flush_for_room, give_way, is_for_room,
+    Earlier, Handle, IdleEnd, NotifyOnDrop, Operation, PATIENCE, PassOn, PausePolls, Purpose,
+    Turns, WRITES_PER_WAIT, current_send_id, flush_for_room, give_way, is_for_room, note_accepted,
+    note_accepted_tls,
 };
 use crate::backend::*;
 use crate::error::BoxDynError;
@@ -1053,8 +1054,9 @@ where
                         trace!("poll_next: received task from source");
 
                         task.wait_in(waiting);
+                        let send_id = task.send_id();
                         let send = || TaskSink::start_send(Pin::new(&mut *into), task);
-                        if let Err(e) = turns.send(piped, None, send) {
+                        if let Err(e) = turns.send(piped, None, send_id, false, send) {
                             trace!(error = ?e, "poll_next: destination start_send failed");
                             return Poll::Ready(Err(inner(e)));
                         }
@@ -1267,6 +1269,7 @@ impl<Dst, S> Pipe<Dst, S> {
         if turns.relay.take_event() {
             room.flushed = false;
         }
+        let mut meaning = PassOn::default();
         let mut in_break = false;
         let producer_cx = &mut Context::from_waker(cx.waker());
         let result = turns.poll(pushed, operation, cx, |pushed, cx| {
@@ -1338,6 +1341,13 @@ impl<Dst, S> Pipe<Dst, S> {
         if turns.may_send(piped, false) {
             writes.end(idle, turns);
         }
+        if matches!(result, Poll::Ready(Err(_))) {
+            if operation == Operation::SinkReady {
+                meaning.note_poll();
+            } else {
+                meaning.note();
+            }
+        }
         result
     }
 }
@@ -1350,6 +1360,7 @@ where
 {
     type Error = PipeError;
     fn start_send(self: Pin<&mut Self>, item: T) -> Result<(), Self::Error> {
+        let (mut meaning, item) = (PassOn::default(), item);
         let Self {
             into,
             turns,
@@ -1359,18 +1370,36 @@ where
             writes,
             ..
         } = self.get_mut();
-        turns.collect::<PipeError>(pushed)?;
+        turns
+            .collect::<PipeError>(pushed)
+            .inspect_err(|_| meaning.note())?;
         // Readiness can be gone if the pipe was polled as a backend since.
         if !turns.may_send(pushed, true) {
+            meaning.0 = Earlier::Unaffected(current_send_id());
             return Err(inner("The pipe is busy; task was not sent"));
         }
         // The task may need a flush, also if the sink was not ready any more.
         room.flushed = false;
         room.has_room = false;
         writes.begin(idle);
-        turns
-            .send(pushed, None, || into.start_send_unpin(item))
-            .map_err(inner)
+        let send_id = current_send_id();
+        let result = turns
+            .send(pushed, None, send_id, true, || into.start_send_unpin(item))
+            .map_err(inner);
+        match result {
+            Ok(sent) => {
+                if sent.tainted {
+                    note_accepted(None, sent.already_stored);
+                } else {
+                    note_accepted_tls(sent.already_stored);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                meaning.note();
+                Err(err)
+            }
+        }
     }
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.get_mut().poll_sink(Operation::SinkReady, cx)
