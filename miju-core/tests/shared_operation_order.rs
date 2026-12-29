@@ -220,40 +220,33 @@ async fn run_together(tasks: Vec<Pin<Box<dyn Future<Output = ()>>>>) {
 
 #[tokio::test]
 async fn lookups_in_a_loop_let_a_producer_and_a_consumer_go() {
-    let handle = database();
-    let count = Rc::new(Cell::new(0));
-    let (sent, received) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
-    let producer = {
-        let (handle, count, sent) = (handle.clone(), count.clone(), sent.clone());
-        async move {
-            send_all(handle, 100).await;
-            sent.set(count.get());
+    let mut handle = database();
+    let others: [Pin<Box<dyn Future<Output = ()>>>; 2] = [
+        Box::pin(send_all(handle.clone(), 100)),
+        Box::pin(receive_all(handle.clone(), 100)),
+    ];
+    let running = Rc::new(Cell::new(others.len()));
+    let others = others.map(|other| {
+        let running = running.clone();
+        Box::pin(async move {
+            other.await;
+            running.set(running.get() - 1);
+        }) as Pin<Box<dyn Future<Output = ()>>>
+    });
+    let lookups = async move {
+        let start = Instant::now();
+        while running.get() > 0 {
+            // For each task, the others wait for about `LATE`. How many lookups that makes
+            // depends on the machine.
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{} of the others still wait",
+                running.get()
+            );
+            look_up(&mut handle).await;
         }
     };
-    let consumer = {
-        let (handle, count, received) = (handle.clone(), count.clone(), received.clone());
-        async move {
-            receive_all(handle, 100).await;
-            received.set(count.get());
-        }
-    };
-    let lookups = look_up_all(handle, count, 5_000);
-    run_together(vec![
-        Box::pin(lookups),
-        Box::pin(producer),
-        Box::pin(consumer),
-    ])
-    .await;
-    assert!(
-        sent.get() < 1_000,
-        "100 tasks sent in {} lookups",
-        sent.get()
-    );
-    assert!(
-        received.get() < 1_000,
-        "100 tasks received in {} lookups",
-        received.get()
-    );
+    run_together(others.into_iter().chain([Box::pin(lookups) as _]).collect()).await;
 }
 
 /// The loops use the inner handle, and the others reach it through another backend.
