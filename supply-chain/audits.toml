@@ -7,6 +7,12 @@ criteria = "safe-to-deploy"
 delta = "0.2.9 -> 0.2.10"
 notes = "Reviewed the checksum-verified crates.io package delta. The parser now respects quoted and escaped display text and handles non-ASCII input at UTF-8 boundaries. The longer local-part option is opt-in. The workspace uses FromStr and Error with default features disabled; the new optional integrations are outside its resolved graph. No new unsafe code or I/O."
 
+[[audits.email_address]]
+who = "Codex (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "0.3.0 -> 0.3.1"
+notes = "Compared the checksum-verified crates.io archives. The release narrows the package file list and updates the README and lockfile. Rust sources, tests, features and dependency requirements are identical."
+
 [[audits.form_urlencoded]]
 who = "Codex (AI-assisted review)"
 criteria = "safe-to-deploy"
@@ -30,6 +36,12 @@ who = "Claude (AI-assisted review)"
 criteria = "safe-to-deploy"
 delta = "0.20.4 -> 0.21.0"
 notes = "Reviewed the checksum-verified crates.io package delta, focusing on the AtomicBucket rewrite. Values go into per-thread stripes of raw-allocated blocks; each slot is written once and published by a release store of its ready flag, and readers only form slices over the leading run of published slots. Clearing detaches a stripe's list, flips a phase bit and waits until every operation that entered in the previous phase has exited before freeing the blocks. Drop now frees the remaining blocks and values instead of leaking them, and Sync requires T: Send + Sync. New loom tests cover the protocol behind cfg(loom), which this workspace does not set. The reservoir sampling fix, recency tracking and shared descriptions are safe Rust. crossbeam-epoch is removed and rand moves to 0.10."
+
+[[audits.mio]]
+who = "Codex (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "1.2.4 -> 1.2.6"
+notes = "Reviewed the checksum-verified release delta. Windows named pipe operations retain their pipe and buffers through completion and discard stale completions by operation ID. Unix socket address lengths are bounded. Platform changes also cover QNX, Emscripten and BSD kqueue."
 
 [[audits.pin-project]]
 who = "Codex (AI-assisted review)"
@@ -157,6 +169,24 @@ criteria = "safe-to-deploy"
 delta = "0.3.1 -> 0.4.2"
 notes = "Reviewed the checksum-verified crates.io package delta. Adds a Java-compatible encoder and decoder in safe Rust, without length-driven preallocation; metrics-util does not call them. Store bins accept weighted counts, and merging now sums the collapsed bins of the sketch being merged rather than its own. Dependencies are unchanged, with no unsafe code or I/O."
 
+[[audits.thiserror]]
+who = "Codex (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "2.0.21 -> 2.0.24"
+notes = "Reviewed the checksum-verified crates.io delta. The facade pins thiserror-impl 2.0.24. The build script, compiler probe and runtime code are identical. The test suite raises the minimum version of trybuild."
+
+[[audits.thiserror-impl]]
+who = "Codex (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "2.0.21 -> 2.0.24"
+notes = "Reviewed the checksum-verified crates.io delta. The derive parser accepts field shorthand after a colon in struct literals. Format bound inference trims whitespace and leaves malformed references to rustc. The macro dependencies and Rust 1.77 minimum are identical."
+
+[[audits.tokio]]
+who = "Codex (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "1.54.2 -> 1.55.0"
+notes = "Reviewed the checksum-verified release delta. Raw waker clones increment the Arc count and by-reference wakes retain the borrowed count. Oneshot completion clears the sender task flag before taking its waker. Timer re-registration releases the wheel lock before waking. Windows API declarations link directly to kernel32.dll through windows-link."
+
 [[audits.url]]
 who = "Codex (AI-assisted review)"
 criteria = "safe-to-deploy"
@@ -180,3 +210,15 @@ who = "Codex (AI-assisted review)"
 criteria = "safe-to-deploy"
 delta = "1.29.2 -> 1.29.3"
 notes = "Reviewed the checksum-verified crates.io package delta. Default Serde output is unchanged. The optional byte adapter reads sequences into a fixed 16-byte buffer and checks the exact length; the string-format wrappers reject byte input. Clock sequence backends change for v1 and v6, which this workspace does not enable. The v4 and v5 paths are unchanged, with no new unsafe code or I/O."
+
+[[audits.uuid]]
+who = "Codex (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "1.29.3 -> 1.30.0"
+notes = "Reviewed the checksum-verified crates.io delta. Native v4 generation still fills fixed buffers with getrandom. The explicit rng-getrandom feature takes precedence over rng-rand. The optional bare Wasm js path uses getrandom through uuid-rng-internal. Timestamp splitting checks the bound before narrowing to u64. All 102 upstream library tests with v4, v5 and serde passed on macOS."
+
+[[audits.windows-link]]
+who = "Codex (AI-assisted review)"
+criteria = "safe-to-deploy"
+version = "0.101.0"
+notes = "Reviewed the complete checksum-verified no_std crate. Its link macro emits extern declarations and matching function pointer aliases, validates ordinal ranges at compile time and uses raw-dylib on Windows. The crate has no dependencies or build script."
