@@ -180,3 +180,9 @@ who = "Codex (AI-assisted review)"
 criteria = "safe-to-deploy"
 delta = "1.29.2 -> 1.29.3"
 notes = "Reviewed the checksum-verified crates.io package delta. Default Serde output is unchanged. The optional byte adapter reads sequences into a fixed 16-byte buffer and checks the exact length; the string-format wrappers reject byte input. Clock sequence backends change for v1 and v6, which this workspace does not enable. The v4 and v5 paths are unchanged, with no new unsafe code or I/O."
+
+[[audits.uuid]]
+who = "Codex (AI-assisted review)"
+criteria = "safe-to-deploy"
+delta = "1.29.3 -> 1.30.0"
+notes = "Reviewed the checksum-verified crates.io delta. Native v4 generation still fills fixed buffers with getrandom. The explicit rng-getrandom feature takes precedence over rng-rand. The optional bare Wasm js path uses getrandom through uuid-rng-internal. Timestamp splitting checks the bound before narrowing to u64. All 102 upstream library tests with v4, v5 and serde passed on macOS."
