@@ -6,6 +6,7 @@
 //! result for that handle, so one that is idle or cancelled holds up nobody.
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     error::Error,
     panic::{RefUnwindSafe, UnwindSafe},
@@ -17,9 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_sink::Sink;
 use futures_timer::Delay;
 use futures_util::{
-    FutureExt,
+    FutureExt, SinkExt,
     task::{ArcWake, WakerRef, waker_ref},
 };
 
@@ -34,6 +36,14 @@ pub(super) const WRITES_PER_WAIT: u32 = 4;
 /// How long a sink without room may take to get some before somebody flushes it. Many
 /// sinks are only not ready for a moment, and a flush would cut the batch in two.
 pub(super) const PATIENCE: Duration = Duration::from_millis(100);
+
+/// The same if the last flush has written everything. Another one can only help if
+/// tasks reach the sink in a way that nobody here knows of, and may make the sink start
+/// again with what it does to get room.
+const LONG_PATIENCE: Duration = Duration::from_secs(1);
+
+/// The longest such time.
+const LONGEST_PATIENCE: Duration = Duration::from_secs(60);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -495,6 +505,10 @@ pub(super) struct Handle {
     due: bool,
     /// Its last result was an error, so the sink may still hold its tasks.
     failed: bool,
+    /// Another handle has written its tasks, and it has asked neither for a flush nor for
+    /// room since. Its next flush has nothing to do, and in a sink without room it may not
+    /// end before there is some.
+    written: bool,
     /// It waits for its turn.
     in_line: bool,
     /// It waits for its turn or inside the sink, and [`Turns::wake`] has not woken it
@@ -520,6 +534,12 @@ impl RefUnwindSafe for Handle {}
 impl Handle {
     pub(super) fn id(&self) -> usize {
         self.id
+    }
+
+    /// Notes that it has asked the sink for room. Whatever the answer is, a sink further
+    /// below may have reserved room for it until a flush, which has something to do then.
+    pub(super) fn asked_for_room(&mut self) {
+        self.written = false;
     }
 
     /// It has found room, and leaves it to one that waits longer.
@@ -593,6 +613,39 @@ pub(super) enum Purpose {
     Assist,
 }
 
+thread_local! {
+    /// Exists during [`flush_for_room`], and tells whether a layer gave way.
+    static FOR_ROOM: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Runs `flush`, whose only purpose is to make room, so nobody asked for it. Also returns
+/// whether another layer gave way, so that its answer does not mean that the sink is empty.
+///
+/// The sink can be another layer with users of its own, who may wait for room as well. Then
+/// they flush the sink below, with pauses that this flush would cut short. A layer therefore
+/// leaves such a flush to them and answers `Ok`, unless it has tasks of whoever flushes, or
+/// has failed to write some. A flush that somebody has asked for always goes on.
+pub(super) fn flush_for_room<T>(flush: impl FnOnce() -> T) -> (T, bool) {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FOR_ROOM.set(self.0);
+        }
+    }
+    let _reset = Reset(FOR_ROOM.replace(Some(false)));
+    (flush(), FOR_ROOM.get() == Some(true))
+}
+
+/// Whether another layer runs this flush in [`flush_for_room`].
+pub(super) fn is_for_room() -> bool {
+    FOR_ROOM.get().is_some()
+}
+
+/// Notes that this layer leaves such a flush to its own users.
+pub(super) fn give_way() {
+    FOR_ROOM.set(Some(true));
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Owner {
     /// Nobody waits for the result of anything in the sink.
@@ -605,11 +658,25 @@ enum Owner {
     /// As `Free`, but the last flush failed. Some sinks still hold tasks then, such
     /// as those sent while the failed write ran. One more flush keeps them apart.
     Leftover,
+    /// As `Free`, but a flush for room goes on. It writes what others sent, so whoever
+    /// sends next completes it first and does not get its result.
+    Room,
 }
 
 #[derive(Debug, Default)]
 struct State {
     owner: Owner,
+    /// The last flush succeeded, and nobody here has sent anything since. Not so at
+    /// first: the sink may have been used before.
+    is_empty: bool,
+    /// The last flush failed, so the sink may be full of tasks that only another one writes.
+    has_failed: bool,
+    /// Exists while the sink has no room.
+    full: Option<Full>,
+    /// There was some when somebody last asked, and nobody has used it yet.
+    has_room: bool,
+    /// The flush for room that goes on takes long. The sink may have room before it ends.
+    is_slow: bool,
     /// Another handle waits for the owner's flush, so the owner sends nothing
     /// more before that flush is complete.
     awaited: bool,
@@ -626,7 +693,85 @@ struct State {
     unflushed: Vec<String>,
 }
 
+/// When to flush a sink without room.
+///
+/// A flush may need many polls, but some sinks start again with what they do to get room with
+/// each of them. So if it does not end, there is a time with polls, and a pause with only
+/// a few, which grows.
+#[derive(Debug)]
+struct Full {
+    /// The end of the current time.
+    timer: Delay,
+    /// This is a time with polls of a flush.
+    flushes: bool,
+    /// The time from the end of a flush to the next one.
+    patience: Duration,
+    /// The last pause of a flush that goes on.
+    pause: Duration,
+    /// The polls that this pause still allows.
+    polls: PausePolls,
+}
+
+impl Full {
+    /// Waits for the next flush.
+    fn wait(&mut self) {
+        self.flushes = false;
+        self.pause = PATIENCE;
+        self.polls = PausePolls::default();
+        self.timer.reset(self.patience);
+    }
+}
+
 impl State {
+    /// Whether to flush the sink, which has no room, now.
+    fn may_flush(&mut self, wakers: &Wakers) -> bool {
+        let relay = waker_ref(&wakers.relay);
+        let cx = &mut Context::from_waker(&relay);
+        loop {
+            let full = self.full.get_or_insert_with(|| {
+                let patience = if self.is_empty {
+                    LONG_PATIENCE
+                } else {
+                    PATIENCE
+                };
+                Full {
+                    timer: Delay::new(patience),
+                    flushes: false,
+                    patience,
+                    pause: PATIENCE,
+                    polls: PausePolls::default(),
+                }
+            });
+            if full.timer.poll_unpin(cx).is_pending() {
+                return full.flushes || full.polls.is_due(wakers);
+            }
+            if full.flushes {
+                self.is_slow = true;
+                if self.owner == Owner::Room {
+                    (self.owner, self.awaited) = (Owner::Free, false);
+                }
+                full.flushes = false;
+                full.polls = full.polls.of_next_pause(full.pause < LONGEST_PATIENCE);
+                full.pause = LONGEST_PATIENCE.min(full.pause * 2);
+                full.timer.reset(full.pause);
+            } else {
+                full.flushes = true;
+                full.timer.reset(LONG_PATIENCE.max(full.pause * 4));
+            }
+        }
+    }
+
+    /// Starts to wait again after a flush for room.
+    fn be_patient(&mut self) {
+        if let Some(full) = &mut self.full {
+            full.patience = LONGEST_PATIENCE.min(full.patience * 2);
+            if self.is_empty {
+                full.patience = full.patience.max(LONG_PATIENCE);
+            }
+            full.wait();
+        }
+    }
+
     fn is_owner(&self, handle: &Handle) -> bool {
         self.owner == Owner::Handle(handle.id)
     }
@@ -635,7 +780,7 @@ impl State {
         match self.owner {
             Owner::Free => true,
             Owner::Handle(id) => id == handle.id && (promised || !self.awaited),
-            Owner::Dropped | Owner::Leftover => false,
+            Owner::Dropped | Owner::Leftover | Owner::Room => false,
         }
     }
 
@@ -645,6 +790,7 @@ impl State {
         };
         handle.due = self.following.contains_key(&handle.id);
         handle.failed = result.is_err();
+        handle.written = result.is_ok() && !handle.due;
         result.map_err(|error| {
             let error = error.downcast::<E>();
             *error.expect("the handles of a sink share its error type")
@@ -694,6 +840,13 @@ impl State {
     }
 
     fn flushed(&mut self, failed: bool) {
+        self.is_empty = !failed;
+        self.has_failed = failed;
+        self.is_slow = false;
+        if let Some(full) = &mut self.full {
+            // Somebody else may have completed the flush for room.
+            full.wait();
+        }
         self.owner = match self.owner {
             Owner::Handle(_) | Owner::Dropped if failed => Owner::Leftover,
             _ => Owner::Free,
@@ -735,6 +888,7 @@ impl Turns {
             id: self.handles.fetch_add(1, Ordering::Relaxed),
             due: false,
             failed: false,
+            written: false,
             in_line: false,
             waits: false,
             gives_way: false,
@@ -834,6 +988,17 @@ impl Turns {
             }
             // It retries a flush, or has nothing to flush.
             let idle = purpose == Purpose::Flush && !handle.due;
+            if idle && std::mem::take(&mut handle.written) {
+                return Poll::Ready(Ok(false));
+            }
+            let is_free = state.owner == Owner::Free;
+            if idle && is_free && state.has_room && is_for_room() {
+                // While the sink has an owner, those who wait cannot use the room.
+                drop(state);
+                std::task::ready!(self.poll_leave_room(handle));
+                lock(&self.state).has_room = false;
+                continue;
+            }
             let owner = state.owner;
             match owner {
                 // The task that this handle submitted a duplicate of is still on
@@ -846,6 +1011,18 @@ impl Turns {
                     self.release();
                     return Poll::Pending;
                 }
+                // Whoever waits for room here flushes the sink.
+                Owner::Free | Owner::Room
+                    if idle
+                        && !handle.failed
+                        && state.full.is_some()
+                        && !state.has_failed
+                        && is_for_room() =>
+                {
+                    self.relay.leave_line(handle);
+                    give_way();
+                    return Poll::Ready(Ok(false));
+                }
                 Owner::Free => return Poll::Ready(Ok(true)),
                 Owner::Handle(id) if id == handle.id => {
                     if purpose != Purpose::Send || !state.awaited {
@@ -854,11 +1031,25 @@ impl Turns {
                 }
                 // The owner gets its own result. A handle that retries has to go
                 // on, because the sink may still hold its tasks as well.
-                Owner::Handle(_) if idle && !handle.failed => return Poll::Ready(Ok(false)),
-                Owner::Handle(_) | Owner::Dropped | Owner::Leftover => {}
+                Owner::Handle(_) if idle && !handle.failed => {
+                    self.relay.leave_line(handle);
+                    return Poll::Ready(Ok(false));
+                }
+                // No handle waits for what the sink holds, and it may never write that.
+                Owner::Room if purpose == Purpose::Close => return Poll::Ready(Ok(true)),
+                Owner::Handle(_) | Owner::Dropped | Owner::Leftover | Owner::Room => {}
             }
             drop(state);
             let Poll::Ready(result) = flush(cx) else {
+                let mut state = lock(&self.state);
+                if owner == Owner::Room {
+                    // The end of its time also ends this flush for the others.
+                    state.may_flush(&self.wakers);
+                    if state.owner != owner {
+                        continue;
+                    }
+                }
+                drop(state);
                 if purpose != Purpose::Assist {
                     lock(&self.state).awaited = true;
                     handle.gives_way = false;
@@ -877,8 +1068,13 @@ impl Turns {
                     }
                     self.release();
                 }
-                Owner::Dropped | Owner::Leftover | Owner::Free => {
-                    lock(&self.state).flushed(result.is_err());
+                Owner::Dropped | Owner::Leftover | Owner::Room | Owner::Free => {
+                    let mut state = lock(&self.state);
+                    state.flushed(result.is_err());
+                    if owner == Owner::Room {
+                        state.be_patient();
+                    }
+                    drop(state);
                     self.release();
                     if owner == Owner::Leftover && idle && handle.failed {
                         // It retried what its own failed flush left in the sink.
@@ -900,12 +1096,30 @@ impl Turns {
     /// Lets those use the room in the sink first that wait longer than `handle`, unless
     /// they do not come for a while.
     pub(super) fn poll_give_way(&self, handle: &mut Handle) -> Poll<()> {
+        if handle.is_worker {
+            return self.poll_others(handle, GRACE);
+        }
         // A producer may have given up, but the worker comes back.
-        let length = if handle.is_worker {
-            GRACE
-        } else {
-            self.relay.wait_for_worker()
-        };
+        let length = self.relay.wait_for_worker();
+        let gives_way = self.relay.others_wait_longer(handle);
+        std::task::ready!(self.poll_others(handle, length));
+        if gives_way {
+            self.relay.note_worker(false);
+        }
+        Poll::Ready(())
+    }
+
+    /// The other layer has found room with `handle` and does not use it. Its flush releases
+    /// the room, but can also make the sink lose it, so those who wait here go first. This
+    /// is short, as the room can be missing elsewhere.
+    pub(super) fn poll_leave_room(&self, handle: &mut Handle) -> Poll<()> {
+        if handle.grace.is_none() {
+            self.relay.leave_line(handle);
+        }
+        self.poll_others(handle, GRACE)
+    }
+
+    fn poll_others(&self, handle: &mut Handle, length: Duration) -> Poll<()> {
         if self.relay.others_wait_longer(handle) {
             self.relay.wait_in_line(handle);
             let grace = handle.grace.get_or_insert_with(|| {
@@ -915,13 +1129,69 @@ impl Turns {
             });
             let relay = waker_ref(&self.relay);
             std::task::ready!(grace.poll_unpin(&mut Context::from_waker(&relay)));
-            if !handle.is_worker {
-                self.relay.note_worker(false);
-            }
             self.relay.skip_others(handle);
         }
         handle.grace = None;
         Poll::Ready(())
+    }
+
+    /// Waits until the sink has room for a task of `handle`, whose turn it is.
+    ///
+    /// Some sinks have no room before somebody flushes what they hold, such as tasks of
+    /// this handle, or those that a failed flush left. So `handle` flushes the sink if it
+    /// gets no room by itself for a while. If the sink then fails to write tasks whose
+    /// result `handle` does not wait for, `handle` tries again later.
+    pub(super) fn poll_room<T, S>(
+        &self,
+        handle: &mut Handle,
+        sink: &mut S,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), S::Error>>
+    where
+        S: Sink<T, Error: Error + Send + Sync + 'static> + Unpin + ?Sized,
+    {
+        loop {
+            let answer = sink.poll_ready_unpin(cx);
+            handle.asked_for_room();
+            lock(&self.state).has_room = matches!(answer, Poll::Ready(Ok(())));
+            if answer.is_ready() {
+                self.answered();
+                return answer;
+            }
+            self.relay.wait_in_line(handle);
+            if !lock(&self.state).may_flush(&self.wakers) {
+                return Poll::Pending;
+            }
+            if let Some(full) = &mut lock(&self.state).full {
+                full.polls.note_poll(&self.wakers);
+            }
+            let (flushed, _) = flush_for_room(|| sink.poll_flush_unpin(cx));
+            let Poll::Ready(result) = flushed else {
+                let mut state = lock(&self.state);
+                if state.owner == Owner::Free && !state.is_slow {
+                    state.owner = Owner::Room;
+                }
+                if state.full.as_ref().is_some_and(|full| !full.flushes) {
+                    // The sink may have to start again with what it does to get room.
+                    continue;
+                }
+                return Poll::Pending;
+            };
+            let is_owner = lock(&self.state).is_owner(handle);
+            let result = self.finish(handle, result);
+            lock(&self.state).be_patient();
+            if is_owner && result.is_err() {
+                return Poll::Ready(result);
+            }
+        }
+    }
+
+    /// Notes that the sink has said whether it accepts a task. It owes nobody a wake-up
+    /// after that, even if the handle that asked does not use it.
+    pub(super) fn answered(&self) {
+        if lock(&self.state).full.take().is_some() {
+            self.release();
+        }
     }
 
     /// Sends a task of `handle`, whose turn it is, with the key reserved for it.
@@ -932,8 +1202,14 @@ impl Turns {
         send: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
         // Even if the sink refuses this task, it may hold earlier ones.
-        lock(&self.state).owner = Owner::Handle(handle.id);
+        {
+            let mut state = lock(&self.state);
+            state.owner = Owner::Handle(handle.id);
+            state.has_room = false;
+            state.is_empty = false;
+        }
         handle.due = true;
+        handle.written = false;
         self.relay.leave_line(handle);
         send()?;
         if let Some(key) = reservation.and_then(|mut reserved| reserved.key.take()) {
@@ -973,6 +1249,7 @@ impl Turns {
         self.collect(handle)?;
         // Every task is behind it, so the error of closing is its own.
         handle.failed = result.is_err();
+        handle.written = false;
         self.finish(handle, result)
     }
 
@@ -1049,5 +1326,375 @@ impl Turns {
     /// not the result of a flush, so that the tasks can be sent again.
     pub(super) fn release_keys(&self) {
         lock(&self.state).release_keys();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+
+    use futures_util::task::noop_waker_ref;
+
+    use super::*;
+
+    fn patience_after(state: &mut State, flushes: usize) -> Vec<u128> {
+        assert!(!state.may_flush(&Wakers::default()));
+        let mut times = vec![state.full.as_ref().unwrap().patience.as_millis()];
+        for _ in 0..flushes {
+            state.be_patient();
+            times.push(state.full.as_ref().unwrap().patience.as_millis());
+        }
+        times
+    }
+
+    /// Others may still write, or it may need some time to be able to write again.
+    #[test]
+    fn a_sink_that_cannot_write_gets_more_and_more_time() {
+        let times = patience_after(&mut State::default(), 11);
+        assert_eq!(times[..5], [100, 200, 400, 800, 1600]);
+        assert_eq!(times[10..], [60_000, 60_000]);
+    }
+
+    /// The next flush for room begins as the first one, whoever has completed the last one.
+    #[test]
+    fn nothing_stays_of_a_flush_for_room() {
+        for is_slow in [false, true] {
+            let mut state = State::default();
+            patience_after(&mut state, 3);
+            let full = state.full.as_mut().unwrap();
+            (full.flushes, full.pause) = (!is_slow, LONGEST_PATIENCE);
+            full.polls = PausePolls(Some([4; 2]));
+            state.is_slow = is_slow;
+            state.flushed(false);
+            let full = state.full.as_ref().unwrap();
+            assert!(!full.flushes && !state.is_slow);
+            assert_eq!((full.pause, full.polls.0), (PATIENCE, None));
+        }
+    }
+
+    /// It has no room, and its flush does not end. It notes its polls.
+    #[derive(Default)]
+    struct Stuck {
+        polls: String,
+        /// Its flush can always go on.
+        wakes: bool,
+    }
+
+    impl Sink<()> for Stuck {
+        type Error = std::fmt::Error;
+
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.polls.push('r');
+            Poll::Pending
+        }
+
+        fn start_send(self: Pin<&mut Self>, (): ()) -> Result<(), Self::Error> {
+            unreachable!("it has no room")
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.polls.push('f');
+            if self.wakes {
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        }
+
+        fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    /// A poll of the flush may take back what the sink did to get room, so somebody has to
+    /// ask for it again.
+    #[test]
+    fn a_wake_up_in_a_pause_allows_one_poll_of_the_flush() {
+        let (turns, mut sink) = (Turns::default(), Stuck::default());
+        let mut handle = turns.handle();
+        {
+            let mut state = lock(&turns.state);
+            patience_after(&mut state, 0);
+            let full = state.full.as_mut().unwrap();
+            full.timer.reset(LONGEST_PATIENCE);
+            full.polls = PausePolls(Some([2, 1]));
+        }
+        let cx = &mut Context::from_waker(noop_waker_ref());
+        let mut poll = || {
+            assert!(turns.poll_room(&mut handle, &mut sink, cx).is_pending());
+            std::mem::take(&mut sink.polls)
+        };
+        assert_eq!(poll(), "r");
+        let (sink, backend) = (&turns.wakers.sink, &turns.wakers.backend);
+        for (waker, calls) in [
+            (sink, "rfr"),
+            (backend, "rfr"),
+            (sink, "rfr"),
+            (sink, "r"),
+            (backend, "r"),
+        ] {
+            ArcWake::wake_by_ref(waker);
+            assert_eq!(poll(), calls);
+            assert_eq!(poll(), "r");
+        }
+    }
+
+    /// A sink may get room in many steps, and start again with them after each poll of the
+    /// flush.
+    #[test]
+    fn some_of_the_longest_pauses_have_no_polls() {
+        let turns = Turns::default();
+        let mut sink = Stuck {
+            wakes: true,
+            ..Stuck::default()
+        };
+        let mut handle = turns.handle();
+        patience_after(&mut lock(&turns.state), 0);
+        let waker = waker_ref(&turns.wakers.sink);
+        let all = "rfrfrfrfr";
+        for (grows, polls) in [
+            (true, all),
+            (true, all),
+            (false, "r"),
+            (false, all),
+            (false, "r"),
+        ] {
+            if let Some(full) = &mut lock(&turns.state).full {
+                full.polls = full.polls.of_next_pause(grows);
+                full.timer.reset(LONGEST_PATIENCE);
+            }
+            waker.wake_by_ref();
+            ArcWake::wake_by_ref(&turns.wakers.backend);
+            let cx = &mut Context::from_waker(&waker);
+            assert!(turns.poll_room(&mut handle, &mut sink, cx).is_pending());
+            assert_eq!(std::mem::take(&mut sink.polls), polls);
+            // The rest of the backend counts apart, but has none in the same pauses.
+            ArcWake::wake_by_ref(&turns.wakers.backend);
+            assert!(turns.poll_room(&mut handle, &mut sink, cx).is_pending());
+            let polls = if polls == all { "rfr" } else { "r" };
+            assert_eq!(std::mem::take(&mut sink.polls), polls);
+        }
+    }
+
+    #[test]
+    fn a_pause_of_a_long_flush_has_an_end() {
+        let wakers = Wakers::default();
+        let mut state = State::default();
+        patience_after(&mut state, 0);
+        let end_time = |state: &mut State| {
+            let full = state.full.as_mut().unwrap();
+            full.timer.reset(Duration::ZERO);
+            // Another thread ends the timer.
+            let cx = &mut Context::from_waker(noop_waker_ref());
+            while full.timer.poll_unpin(cx).is_pending() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            state.may_flush(&wakers);
+        };
+        for _ in 0..40 {
+            end_time(&mut state);
+        }
+        assert_eq!(state.full.as_ref().unwrap().pause, LONGEST_PATIENCE);
+        // From then on, a pause after a poll of the flush has no polls.
+        for (waker, polls) in [
+            (&wakers.sink, Some([4; 2])),
+            (&wakers.backend, None),
+            (&wakers.backend, Some([4; 2])),
+            (&wakers.sink, None),
+        ] {
+            let full = state.full.as_mut().unwrap();
+            assert_eq!((full.flushes, full.polls.0), (false, polls));
+            ArcWake::wake_by_ref(waker);
+            full.polls.note_poll(&wakers);
+            end_time(&mut state);
+            end_time(&mut state);
+        }
+    }
+
+    /// Another layer around this one flushes a handle without tasks to get room.
+    #[test]
+    fn a_flush_for_room_of_another_layer_gives_way_to_whoever_waits() {
+        let turns = Turns::default();
+        // Whether the sink is flushed, or the handle has nothing to do.
+        let flushes = |handle: &mut Handle| {
+            let flush = |_: &mut Context<'_>| Poll::Ready(Err(std::fmt::Error));
+            let cx = &mut Context::from_waker(noop_waker_ref());
+            match turns.poll_turn(handle, Purpose::Flush, flush, cx) {
+                Poll::Ready(turn) => turn.unwrap(),
+                Poll::Pending => panic!("nothing to wait for"),
+            }
+        };
+        let gives_way = |handle: &mut Handle| {
+            let (flushes, gave_way) = flush_for_room(|| flushes(handle));
+            assert_ne!(flushes, gave_way);
+            gave_way
+        };
+        let (mut idle, mut failed) = (turns.handle(), turns.handle());
+        failed.failed = true;
+        assert!(!gives_way(&mut idle), "nobody waits");
+
+        patience_after(&mut lock(&turns.state), 0);
+        assert!(gives_way(&mut idle));
+        assert!(!gives_way(&mut failed), "it writes again");
+        assert!(flushes(&mut idle), "somebody asked for this flush");
+        lock(&turns.state).owner = Owner::Room;
+        assert!(gives_way(&mut idle));
+
+        // The sink may be full of tasks that only a flush writes.
+        lock(&turns.state).flushed(true);
+        assert!(!gives_way(&mut idle));
+        lock(&turns.state).flushed(false);
+        assert!(gives_way(&mut idle));
+    }
+
+    /// Another layer has found room and has no task for it.
+    #[test]
+    fn a_flush_for_room_leaves_the_room_that_is_there_to_whoever_waits() {
+        let turns = Turns::default();
+        let flush = |handle: &mut Handle| {
+            let flush = |_: &mut Context<'_>| Poll::Ready(Err(std::fmt::Error));
+            let cx = &mut Context::from_waker(noop_waker_ref());
+            let turn = turns.poll_turn(handle, Purpose::Flush, flush, cx);
+            // Whether the sink is flushed.
+            turn.map(Result::unwrap)
+        };
+        let [mut idle, mut waits, mut sends] = [turns.handle(), turns.handle(), turns.handle()];
+        lock(&turns.state).has_room = true;
+        assert_eq!(flush_for_room(|| flush(&mut idle)).0, Poll::Ready(true));
+
+        turns.wait(&mut waits);
+        lock(&turns.state).has_room = true;
+        assert!(flush_for_room(|| flush(&mut idle)).0.is_pending());
+        assert_eq!(flush(&mut idle), Poll::Ready(true), "somebody asked for it");
+
+        let sent = turns.send(&mut sends, None, || Ok::<_, std::fmt::Error>(()));
+        sent.unwrap();
+        assert!(!lock(&turns.state).has_room, "somebody has used it");
+        assert_eq!(flush_for_room(|| flush(&mut idle)).0, Poll::Ready(false));
+        assert!(!turns.relay.others_in_line(&waits), "it waits for nothing");
+
+        lock(&turns.state).has_room = true;
+        assert_eq!(
+            flush_for_room(|| flush(&mut sends)).0,
+            Poll::Ready(true),
+            "nobody else can use the room before it has flushed"
+        );
+        turns
+            .finish(&mut sends, Ok::<_, std::fmt::Error>(()))
+            .unwrap();
+
+        turns.wait(&mut waits);
+        let mut state = lock(&turns.state);
+        (state.has_room, state.owner) = (true, Owner::Handle(sends.id));
+        drop(state);
+        assert_eq!(
+            flush_for_room(|| flush(&mut idle)).0,
+            Poll::Ready(false),
+            "nobody can use the room before that handle has flushed"
+        );
+
+        let mut state = lock(&turns.state);
+        (state.has_room, state.owner) = (false, Owner::Free);
+        drop(state);
+        patience_after(&mut lock(&turns.state), 0);
+        turns.wait(&mut idle);
+        assert_eq!(
+            flush_for_room(|| flush(&mut idle)),
+            (Poll::Ready(false), true)
+        );
+        assert!(!turns.relay.others_in_line(&waits), "it waits for nothing");
+    }
+
+    #[test]
+    fn a_flush_that_another_handle_has_made_is_not_made_again() {
+        let turns = Turns::default();
+        let cx = &mut Context::from_waker(noop_waker_ref());
+        let send = |handle: &mut Handle| {
+            let sent = turns.send(handle, None, || Ok::<_, std::fmt::Error>(()));
+            sent.unwrap();
+        };
+        // Whether the handle still has to use the sink.
+        let mut turn = |handle: &mut Handle, purpose| {
+            let flush = |_: &mut Context<'_>| Poll::Ready(Ok::<_, std::fmt::Error>(()));
+            match turns.poll_turn(handle, purpose, flush, cx) {
+                Poll::Ready(turn) => turn.unwrap(),
+                Poll::Pending => panic!("nothing to wait for"),
+            }
+        };
+        let (mut a, mut b) = (turns.handle(), turns.handle());
+        send(&mut a);
+        assert!(turn(&mut b, Purpose::Send), "it writes the task first");
+        assert!(!turn(&mut a, Purpose::Flush));
+        assert!(
+            turn(&mut a, Purpose::Flush),
+            "somebody asks for another one"
+        );
+
+        // It may get the result before it flushes.
+        send(&mut a);
+        assert!(turn(&mut b, Purpose::Send));
+        assert!(turn(&mut a, Purpose::Send));
+        assert!(!turn(&mut a, Purpose::Flush));
+
+        send(&mut a);
+        assert!(turn(&mut b, Purpose::Send));
+        assert!(turn(&mut a, Purpose::Send));
+        send(&mut a);
+        assert!(turn(&mut a, Purpose::Flush), "nobody has written that task");
+        turns.finish(&mut a, Ok::<_, std::fmt::Error>(())).unwrap();
+        assert!(turn(&mut a, Purpose::Flush));
+    }
+
+    #[test]
+    fn a_flush_for_room_ends_also_with_a_panic() {
+        assert!(!is_for_room());
+        let (_, gave_way) = flush_for_room(|| {
+            assert_eq!(flush_for_room(give_way), ((), true));
+            assert_eq!(flush_for_room(|| ()), ((), false));
+            assert!(is_for_room());
+            give_way();
+            assert_eq!(flush_for_room(|| ()), ((), false));
+        });
+        assert!(gave_way);
+        assert!(!is_for_room());
+        let panics = std::panic::catch_unwind(|| flush_for_room(|| panic!("on purpose")));
+        assert!(panics.is_err() && !is_for_room());
+    }
+
+    /// Others look for room again after about a second, also if the sink often had none
+    /// after a flush.
+    #[test]
+    fn nobody_waits_for_long_for_a_flush_for_room() {
+        let wakers = Wakers::default();
+        let mut state = State::default();
+        patience_after(&mut state, 11);
+        let full = state.full.as_mut().unwrap();
+        full.timer.reset(Duration::ZERO);
+        std::thread::sleep(PATIENCE);
+        assert!(state.may_flush(&wakers));
+        state.owner = Owner::Room;
+        assert!(state.may_flush(&wakers));
+        std::thread::sleep(LONG_PATIENCE + PATIENCE);
+        assert!(!state.may_flush(&wakers));
+        assert_eq!(state.owner, Owner::Free);
+    }
+
+    /// Some sinks take long to get room, and start again with every flush.
+    #[test]
+    fn an_empty_sink_gets_more_time() {
+        let mut state = State::default();
+        assert_eq!(patience_after(&mut state, 0), [100]);
+        state.is_empty = true;
+        let times = patience_after(&mut state, 8);
+        assert_eq!(times[..4], [100, 1000, 2000, 4000]);
+        assert_eq!(times[7..], [60_000, 60_000]);
+
+        state.full = None;
+        assert_eq!(patience_after(&mut state, 1), [1000, 2000]);
     }
 }
