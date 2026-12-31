@@ -2,138 +2,69 @@
 
 ## [Unreleased]
 
-- fix(core): track per-task send ids so failed sends release only lost keys ([#218](https://github.com/nanfeng-labs/miju/pull/218))
-- fix(core): flush a full sink when a handle waits for room ([#217](https://github.com/nanfeng-labs/miju/pull/217))
-- fix(core): let operations of a Shared backend take turns ([#216](https://github.com/nanfeng-labs/miju/pull/216))
-- fix(core): keep a busy task from starving others on a Shared backend ([#211](https://github.com/nanfeng-labs/miju/pull/211))
-- fix(core): limit the tasks a pipe moves and keep its results apart ([#210](https://github.com/nanfeng-labs/miju/pull/210))
-- fix(core): give each handle of a shared sink its own write result ([#209](https://github.com/nanfeng-labs/miju/pull/209))
-- fix(core): contain destructor panics of futures dropped together ([#208](https://github.com/nanfeng-labs/miju/pull/208))
-- fix(core): wake every clone of a combined poll strategy ([#207](https://github.com/nanfeng-labs/miju/pull/207))
-- fix(core): drive every strategy of a combined poll strategy ([#206](https://github.com/nanfeng-labs/miju/pull/206))
-- fix(core): use one worker name for all calls of a Persisted driver ([#205](https://github.com/nanfeng-labs/miju/pull/205))
-- fix(core): cancel running tasks on kill without task-context ([#204](https://github.com/nanfeng-labs/miju/pull/204))
-- fix(core): end a worker stream whose start was rejected ([#203](https://github.com/nanfeng-labs/miju/pull/203))
-- fix(sentry): report a finished task to the hub it started on ([#202](https://github.com/nanfeng-labs/miju/pull/202))
-- fix(workflow): report delays that are too long to schedule ([#201](https://github.com/nanfeng-labs/miju/pull/201))
-- fix(file-storage): keep a task's own queue in shared stores ([#200](https://github.com/nanfeng-labs/miju/pull/200))
-- fix(file-storage): report the attempt count of stored results ([#199](https://github.com/nanfeng-labs/miju/pull/199))
-- fix(file-storage): remember null results after reopening a file ([#198](https://github.com/nanfeng-labs/miju/pull/198))
-- fix(core): deliver events emitted through any context clone ([#197](https://github.com/nanfeng-labs/miju/pull/197))
-- fix(core): let the next worker register after an early close ([#196](https://github.com/nanfeng-labs/miju/pull/196))
-- fix(core): cap the event channel of a persistence layer ([#195](https://github.com/nanfeng-labs/miju/pull/195))
-- fix(core): do not lose a wakeup between Shared handles ([#194](https://github.com/nanfeng-labs/miju/pull/194))
-- fix(core): accept a send after Shared reported capacity ([#193](https://github.com/nanfeng-labs/miju/pull/193))
-- fix: contain panics raised while dropping a panic payload ([#192](https://github.com/nanfeng-labs/miju/pull/192))
-- fix(core): keep every Monitor event handler ([#191](https://github.com/nanfeng-labs/miju/pull/191))
-- fix(core): run tasks while a pipe source is always ready ([#190](https://github.com/nanfeng-labs/miju/pull/190))
-- fix(core): ignore rejected duplicates in the circuit breaker ([#189](https://github.com/nanfeng-labs/miju/pull/189))
-- fix(core): pause workers that use a circuit breaker ([#188](https://github.com/nanfeng-labs/miju/pull/188))
-- fix(core): open the circuit only after consecutive failures ([#187](https://github.com/nanfeng-labs/miju/pull/187))
-- fix(core): use the maximum delay when a backoff overflows ([#186](https://github.com/nanfeng-labs/miju/pull/186))
-- test: pin test futures on the stack for Clippy 1.101 ([#185](https://github.com/nanfeng-labs/miju/pull/185))
-- fix(workflow)!: run each graph join once, after its dependencies ([#184](https://github.com/nanfeng-labs/miju/pull/184))
-- fix(workflow): keep filter\_map values that serialize to null ([#183](https://github.com/nanfeng-labs/miju/pull/183))
-- fix(core): apply the Monitor terminator to every shutdown ([#182](https://github.com/nanfeng-labs/miju/pull/182))
-- fix(core): end every Shared handle when its backend ends ([#181](https://github.com/nanfeng-labs/miju/pull/181))
-- fix(core): keep a stop that races with start, pause or resume ([#180](https://github.com/nanfeng-labs/miju/pull/180))
-- fix(core): fetch again when a notification arrives during a fetch ([#179](https://github.com/nanfeng-labs/miju/pull/179))
-- fix(ci): handle Dependabot updates ([#178](https://github.com/nanfeng-labs/miju/pull/178))
-- fix(core): park an idle Persisted worker after an empty asynchronous fetch ([#172](https://github.com/nanfeng-labs/miju/pull/172))
-- fix(core): keep stream and future poll strategies waking after each event ([#171](https://github.com/nanfeng-labs/miju/pull/171))
-- fix(core): keep draining persisted events after dispatch ends on an error ([#170](https://github.com/nanfeng-labs/miju/pull/170))
-- fix(workflow): record a fan-out node's task for every branch it starts ([#169](https://github.com/nanfeng-labs/miju/pull/169))
-- fix(file-storage): wait for clones in worker reads and acknowledgements ([#168](https://github.com/nanfeng-labs/miju/pull/168))
-- fix(core): flush a pipe's own sends before closing its destination ([#167](https://github.com/nanfeng-labs/miju/pull/167))
-- deps(deps): bump rand from 0.10.4 to 0.10.5 ([#166](https://github.com/nanfeng-labs/miju/pull/166))
-- fix(deps): replace yanked Serde 1.0.229 with 1.0.230 ([#165](https://github.com/nanfeng-labs/miju/pull/165))
-- deps: bump metrics to 0.25.1 and metrics-exporter-prometheus to 0.19.0 ([#163](https://github.com/nanfeng-labs/miju/pull/163))
-- fix(deps): update serde\_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 ([#164](https://github.com/nanfeng-labs/miju/pull/164))
-- feat(workflow): add broadcast workflow with per-worker decisions ([#148](https://github.com/nanfeng-labs/miju/pull/148))
-- fix(file-storage): report each handle's own staged changes ([#159](https://github.com/nanfeng-labs/miju/pull/159))
-- feat(core): share worker capacity without holding it while idle ([#160](https://github.com/nanfeng-labs/miju/pull/160))
-- fix(core): leave CustomBackend's sink to producers on worker shutdown ([#161](https://github.com/nanfeng-labs/miju/pull/161))
-- deps: update pin-project-lite to 0.2.19 ([#158](https://github.com/nanfeng-labs/miju/pull/158))
-- deps(deps): bump pin-project from 1.1.13 to 1.2.0 ([#155](https://github.com/nanfeng-labs/miju/pull/155))
-- deps(deps): bump rand from 0.10.3 to 0.10.4 ([#154](https://github.com/nanfeng-labs/miju/pull/154))
-- deps(deps): bump email\_address from 0.2.9 to 0.2.10 ([#153](https://github.com/nanfeng-labs/miju/pull/153))
-- deps(deps): bump sentry-tracing from 0.49.5 to 0.49.6 ([#152](https://github.com/nanfeng-labs/miju/pull/152))
-- deps(deps): bump sentry from 0.49.5 to 0.49.6 ([#151](https://github.com/nanfeng-labs/miju/pull/151))
-- deps(deps): bump uuid from 1.29.2 to 1.29.3 ([#150](https://github.com/nanfeng-labs/miju/pull/150))
-- deps(deps): bump sentry-tower from 0.49.5 to 0.49.6 ([#149](https://github.com/nanfeng-labs/miju/pull/149))
-- fix(deps): update url to 2.5.9 for RUSTSEC-2026-0592 ([#157](https://github.com/nanfeng-labs/miju/pull/157))
-- deps(deps): bump uuid from 1.29.0 to 1.29.2 ([#147](https://github.com/nanfeng-labs/miju/pull/147))
+## [0.4.0](https://github.com/nanfeng-labs/miju/releases/tag/v0.4.0)
 
-### Changed
+- bump: to v0.4.0 ([#219](https://github.com/nanfeng-labs/miju/pull/219))
 
-**Upgrading: feed without flush.** Every handle of a `Shared` backend, and every
-clone of a `MemorySink`, now gets the result of its own tasks. A shared sink
-holds the unflushed tasks of one handle at a time, which changes what happens to
-a task that was fed but not flushed:
+### Upgrading to v0.4.0
 
-- Another handle's flush no longer writes it, and a stopping worker of a
-  `MemoryStorage` no longer flushes it. Flush the handle that fed it.
-- A `Shared` handle may keep it in its own buffer. A worker sees it only after
-  that handle flushes, and dropping the handle loses it. One task that feeds two
-  handles must flush the second before it waits for those tasks.
-- `MemorySink::start_send` without a successful `poll_ready` is refused while
-  another clone has unflushed tasks.
+This release changes the graph workflow join protocol, file storage result records, and several sink, pipe, `Shared`, circuit breaker, and `Monitor` contracts. Check the following before upgrading.
 
-Handles write one after the other. With many producers, one flush for several
-tasks, as in `send_all` or `push_bulk`, is faster than one flush for each.
+#### Stored formats and wire protocols
 
-**Upgrading: a pipe holds up its source.** At most 1,024 of the tasks that a
-`Pipe` moved now wait in memory. The others stay in the source, so a bounded
-channel in front of a pipe holds up its senders. `Pipe::max_waiting` changes the
-limit. Check these cases:
+- **Graph workflow join protocol.** Graph tasks queued by `miju-workflow` 0.3 follow a different join protocol. Let queued graph tasks finish before upgrading, do not run both versions on one queue, and ensure backends drop tasks whose idempotency key they have already accepted. ([#184](https://github.com/nanfeng-labs/miju/pull/184))
+- **CSV file storage attempt counts.** `result_v1` cells now store the attempt count as a second array element. Version 0.3.0 refuses to open files that contain an attempt count and leaves them unchanged. Upgrade every reader and writer of a file before a 0.4.0 worker stores results in it. ([#199](https://github.com/nanfeng-labs/miju/pull/199))
+- **JSON file storage null results and attempt counts.** Entries now store `attempt` and, when a stored result is `null`, `null_result`. Version 0.3.0 ignores these fields and treats reopened `null` results as pending. ([#198](https://github.com/nanfeng-labs/miju/pull/198)) ([#199](https://github.com/nanfeng-labs/miju/pull/199))
 
-- **A job must not wait for room in the channel in front of its own pipe**, for
-  example to send follow-up work. When all running jobs wait, the pipe stops for
-  good. Send such tasks to the destination instead. A higher limit also helps,
-  unless others fill the channel.
-- One write to a database holds at most 1,024 tasks. Raise the limit for a pipe
-  that loads many tasks into a slow database.
-- If the destination keeps more than 1,024 scheduled tasks in memory, urgent ones
-  still in the source can wait behind them. A higher limit avoids that.
+#### Behaviour and dependency changes
 
-**Upgrading: producers beside a pipe.** The worker of a `Pipe` and the producers
-that send through the same pipe now each get the result of their own tasks. Check
-these cases:
+- **Feed without flush.** Every handle of a `Shared` backend, and every clone of a `MemorySink`, now gets the result of its own tasks. A shared sink holds the unflushed tasks of one handle at a time, which changes what happens to a task that was fed but not flushed:
+  - Another handle's flush no longer writes it, and a stopping worker of a `MemoryStorage` no longer flushes it. Flush the handle that fed it.
+  - A `Shared` handle may keep it in its own buffer. A worker sees it only after that handle flushes, and dropping the handle loses it. One task that feeds two handles must flush the second before it waits for those tasks.
+  - `MemorySink::start_send` without a successful `poll_ready` is refused while another clone has unflushed tasks.
 
-- A producer that feeds a task and never flushes no longer stops the worker if the
-  write fails. It gets the error the next time it uses its handle, so flush after
-  the last task.
-- Waiting for readiness can return the error of tasks sent before, not only a
-  flush.
-- `start_send` without a successful `poll_ready` can be refused, for example while
-  the sink holds tasks of the source.
+  Handles write one after the other. With many producers, one flush for several tasks, as in `send_all` or `push_bulk`, is faster than one flush for each. ([#209](https://github.com/nanfeng-labs/miju/pull/209))
+- **A pipe holds up its source.** At most 1,024 of the tasks that a `Pipe` moved now wait in memory. The others stay in the source, so a bounded channel in front of a pipe holds up its senders. `Pipe::max_waiting` changes the limit. Check these cases:
+  - **A job must not wait for room in the channel in front of its own pipe**, for example to send follow-up work. When all running jobs wait, the pipe stops for good. Send such tasks to the destination instead. A higher limit also helps, unless others fill the channel.
+  - One write to a database holds at most 1,024 tasks. Raise the limit for a pipe that loads many tasks into a slow database.
+  - If the destination keeps more than 1,024 scheduled tasks in memory, urgent ones still in the source can wait behind them. A higher limit avoids that. ([#210](https://github.com/nanfeng-labs/miju/pull/210))
+- **Producers beside a pipe.** The worker of a `Pipe` and the producers that send through the same pipe now each get the result of their own tasks. Check these cases:
+  - A producer that feeds a task and never flushes no longer stops the worker if the write fails. It gets the error the next time it uses its handle, so flush after the last task.
+  - Waiting for readiness can return the error of tasks sent before, not only a flush.
+  - `start_send` without a successful `poll_ready` can be refused, for example while the sink holds tasks of the source. ([#210](https://github.com/nanfeng-labs/miju/pull/210))
+- **Operations of a `Shared` backend take turns.** Operations such as `fetch_by_id`, `update` and `check_status` now go in the order in which they came, and let one that came too late go first. Check these cases:
+  - An operation can be pending for up to 4 ms although nobody uses the backend. `now_or_never` can then return `None`, so await the operation instead.
+  - Many very short operations at the same time finish less work in all, as each of them gets its turn. ([#216](https://github.com/nanfeng-labs/miju/pull/216))
+- **A handle that waits for room flushes the sink.** A handle of a `Shared` backend or a `MemorySink` that gets no room for 100 ms now flushes the sink and asks again. Check these cases:
+  - Waiting for readiness can write tasks, and return the error of tasks that the handle sent before. Until now, only a flush or the turn of another handle did.
+  - If the sink has no room for a whole batch, or needs longer than 100 ms to get ready, the batch is written in several parts. If a part fails and the producer sends the whole batch again, tasks can be stored twice. ([#217](https://github.com/nanfeng-labs/miju/pull/217))
+- **Idempotency keys after a failed send.** When a sink below a `MemorySink` reports an error from `start_send`, keys of tasks whose write definitely failed are released so retries work instead of returning a false `Ok`. With a custom sink that does not report which earlier tasks were affected, or when a layer in between buffers, drops or clones tasks, affected unflushed keys stay in doubt: resending them returns an error until a flush of those tasks fails. ([#218](https://github.com/nanfeng-labs/miju/pull/218))
+- **Circuit breaker.** The circuit breaker now opens only after consecutive failures, ignores rejected duplicate task IDs, and pauses workers while open. ([#187](https://github.com/nanfeng-labs/miju/pull/187)) ([#188](https://github.com/nanfeng-labs/miju/pull/188)) ([#189](https://github.com/nanfeng-labs/miju/pull/189))
+- **`Monitor`.** The terminator now applies to `run()` and `MonitorContext::shutdown()` in addition to signal-driven shutdowns, and repeated `on_event` calls keep every handler rather than replacing earlier ones. ([#182](https://github.com/nanfeng-labs/miju/pull/182)) ([#191](https://github.com/nanfeng-labs/miju/pull/191))
+- **Worker start rejection and destructor panics.** A worker stream whose `start()` was rejected now ends after yielding the error, and destructor panics of futures dropped together in workers and `Monitor` are contained. ([#203](https://github.com/nanfeng-labs/miju/pull/203)) ([#208](https://github.com/nanfeng-labs/miju/pull/208))
+- **Shared `Persisted` driver identity.** A shared `Persisted` driver now uses a single worker name across all calls. ([#205](https://github.com/nanfeng-labs/miju/pull/205))
+- **`metrics` 0.25.** `miju`'s `prometheus` feature now uses `metrics` 0.25; applications using `metrics-exporter-prometheus` should update to 0.19. ([#163](https://github.com/nanfeng-labs/miju/pull/163))
 
-**Upgrading: operations of a `Shared` backend take turns.** Operations such as
-`fetch_by_id`, `update` and `check_status` now go in the order in which they came,
-and let one that came too late go first. Check these cases:
+### Features
 
-- An operation can be pending for up to 4 ms although nobody uses the backend.
-  `now_or_never` can then return `None`, so await the operation instead.
-- Many very short operations at the same time finish less work in all, as each of
-  them gets its turn.
+- **`miju-workflow`:** add `miju_workflow::broadcast` with per-worker decisions. ([#148](https://github.com/nanfeng-labs/miju/pull/148))
+- **`miju-core` / `miju`:** add `SharedCapacity` and `WorkerBuilder::share_capacity` to share worker capacity without holding slots while idle. ([#160](https://github.com/nanfeng-labs/miju/pull/160))
 
-**Upgrading: a handle that waits for room flushes the sink.** A handle of a `Shared`
-backend or a `MemorySink` that gets no room for 100 ms now flushes the sink and asks
-again. Check these cases:
+### Fixes
 
-- Waiting for readiness can write tasks, and return the error of tasks that the handle
-  sent before. Until now, only a flush or the turn of another handle did.
-- If the sink has no room for a whole batch, or needs longer than 100 ms to get ready, the
-  batch is written in several parts. If a part fails and the producer sends the whole
-  batch again, tasks can be stored twice.
+- **Workers and lifecycle:** preserve a stop that races with start, pause or resume; deliver events emitted through any context clone; keep every `Monitor` event handler; apply the `Monitor` terminator to every shutdown; end a worker stream whose start was rejected; cancel running tasks on kill without `task-context`; contain destructor panics of futures dropped together. ([#180](https://github.com/nanfeng-labs/miju/pull/180)) ([#182](https://github.com/nanfeng-labs/miju/pull/182)) ([#191](https://github.com/nanfeng-labs/miju/pull/191)) ([#197](https://github.com/nanfeng-labs/miju/pull/197)) ([#203](https://github.com/nanfeng-labs/miju/pull/203)) ([#204](https://github.com/nanfeng-labs/miju/pull/204)) ([#208](https://github.com/nanfeng-labs/miju/pull/208))
+- **Circuit breaker and backoff:** use the maximum delay when a backoff overflows; open the circuit only after consecutive failures; pause workers that use a circuit breaker; ignore rejected duplicates in the circuit breaker. ([#186](https://github.com/nanfeng-labs/miju/pull/186)) ([#187](https://github.com/nanfeng-labs/miju/pull/187)) ([#188](https://github.com/nanfeng-labs/miju/pull/188)) ([#189](https://github.com/nanfeng-labs/miju/pull/189))
+- **Shared backends, pipes and sinks:** leave `CustomBackend`'s sink to producers on worker shutdown; flush a pipe's own sends before closing its destination; end every `Shared` handle when its backend ends; run tasks while a pipe source is always ready; accept a send after `Shared` reported capacity; do not lose a wakeup between `Shared` handles; give each handle of a shared sink its own write result; limit the tasks a pipe moves and keep its results apart; keep a busy task from starving others on a `Shared` backend; let operations of a `Shared` backend take turns; flush a full sink when a handle waits for room; track per-task send ids so failed sends release only lost keys. ([#161](https://github.com/nanfeng-labs/miju/pull/161)) ([#167](https://github.com/nanfeng-labs/miju/pull/167)) ([#181](https://github.com/nanfeng-labs/miju/pull/181)) ([#190](https://github.com/nanfeng-labs/miju/pull/190)) ([#193](https://github.com/nanfeng-labs/miju/pull/193)) ([#194](https://github.com/nanfeng-labs/miju/pull/194)) ([#209](https://github.com/nanfeng-labs/miju/pull/209)) ([#210](https://github.com/nanfeng-labs/miju/pull/210)) ([#211](https://github.com/nanfeng-labs/miju/pull/211)) ([#216](https://github.com/nanfeng-labs/miju/pull/216)) ([#217](https://github.com/nanfeng-labs/miju/pull/217)) ([#218](https://github.com/nanfeng-labs/miju/pull/218))
+- **Poll strategies and persistence:** keep draining persisted events after dispatch ends on an error; keep stream and future poll strategies waking after each event; park an idle `Persisted` worker after an empty asynchronous fetch; fetch again when a notification arrives during a fetch; cap the event channel of a persistence layer; let the next worker register after an early close; use one worker name for all calls of a `Persisted` driver; drive every strategy of a combined poll strategy; wake every clone of a combined poll strategy. ([#170](https://github.com/nanfeng-labs/miju/pull/170)) ([#171](https://github.com/nanfeng-labs/miju/pull/171)) ([#172](https://github.com/nanfeng-labs/miju/pull/172)) ([#179](https://github.com/nanfeng-labs/miju/pull/179)) ([#195](https://github.com/nanfeng-labs/miju/pull/195)) ([#196](https://github.com/nanfeng-labs/miju/pull/196)) ([#205](https://github.com/nanfeng-labs/miju/pull/205)) ([#206](https://github.com/nanfeng-labs/miju/pull/206)) ([#207](https://github.com/nanfeng-labs/miju/pull/207))
+- **File storage:** report each handle's own staged changes; wait for clones in worker reads and acknowledgements; remember null results after reopening a file; report the attempt count of stored results; keep a task's own queue in shared stores. ([#159](https://github.com/nanfeng-labs/miju/pull/159)) ([#168](https://github.com/nanfeng-labs/miju/pull/168)) ([#198](https://github.com/nanfeng-labs/miju/pull/198)) ([#199](https://github.com/nanfeng-labs/miju/pull/199)) ([#200](https://github.com/nanfeng-labs/miju/pull/200))
+- **Workflows:** record a fan-out node's task for every branch it starts; keep `filter_map` values that serialize to null; run each graph join once, after its dependencies; report delays that are too long to schedule. ([#169](https://github.com/nanfeng-labs/miju/pull/169)) ([#183](https://github.com/nanfeng-labs/miju/pull/183)) ([#184](https://github.com/nanfeng-labs/miju/pull/184)) ([#201](https://github.com/nanfeng-labs/miju/pull/201))
+- **Middleware and Sentry:** contain panics raised while dropping a panic payload; report a finished task to the hub it started on. ([#192](https://github.com/nanfeng-labs/miju/pull/192)) ([#202](https://github.com/nanfeng-labs/miju/pull/202))
 
-**Upgrading: idempotency keys after a failed send.** When a sink below a
-`MemorySink` reports an error from `start_send`, keys of tasks whose write
-definitely failed are released so retries work instead of returning a false
-`Ok`. With a custom sink that does not report which earlier tasks were
-affected, or when a layer in between buffers, drops or clones tasks, affected
-unflushed keys stay in doubt: resending them returns an error until a flush of
-those tasks fails.
+### Dependencies and maintenance
+
+- **Security and yank fixes:** update `url` to 2.5.9 for RUSTSEC-2026-0592; update `serde_json` to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650; replace yanked `serde` 1.0.229 with 1.0.230; bump `metrics` to 0.25.1 and `metrics-exporter-prometheus` to 0.19.0. ([#157](https://github.com/nanfeng-labs/miju/pull/157)) ([#163](https://github.com/nanfeng-labs/miju/pull/163)) ([#164](https://github.com/nanfeng-labs/miju/pull/164)) ([#165](https://github.com/nanfeng-labs/miju/pull/165))
+- **Dependency updates:** bump `uuid` (1.29.0 → 1.30.0), `sentry-tower`, `sentry`, `sentry-tracing` (0.49.5 → 0.49.6), `email_address` (0.2.9 → 0.3.1), `rand` (0.10.3 → 0.10.5), `pin-project` (1.1.13 → 1.2.0), `pin-project-lite` (0.2.19), `tracing-subscriber` (0.3.23 → 0.3.24), `tracing-core` (0.1.36 → 0.1.37), `tracing` (0.1.44 → 0.1.45), `tokio` (1.54.1 → 1.55.0), and `thiserror` (2.0.21 → 2.0.24). ([#147](https://github.com/nanfeng-labs/miju/pull/147)) ([#149](https://github.com/nanfeng-labs/miju/pull/149)) ([#150](https://github.com/nanfeng-labs/miju/pull/150)) ([#151](https://github.com/nanfeng-labs/miju/pull/151)) ([#152](https://github.com/nanfeng-labs/miju/pull/152)) ([#153](https://github.com/nanfeng-labs/miju/pull/153)) ([#154](https://github.com/nanfeng-labs/miju/pull/154)) ([#155](https://github.com/nanfeng-labs/miju/pull/155)) ([#158](https://github.com/nanfeng-labs/miju/pull/158)) ([#166](https://github.com/nanfeng-labs/miju/pull/166)) ([#173](https://github.com/nanfeng-labs/miju/pull/173)) ([#174](https://github.com/nanfeng-labs/miju/pull/174)) ([#175](https://github.com/nanfeng-labs/miju/pull/175)) ([#176](https://github.com/nanfeng-labs/miju/pull/176)) ([#177](https://github.com/nanfeng-labs/miju/pull/177)) ([#212](https://github.com/nanfeng-labs/miju/pull/212)) ([#213](https://github.com/nanfeng-labs/miju/pull/213)) ([#214](https://github.com/nanfeng-labs/miju/pull/214)) ([#215](https://github.com/nanfeng-labs/miju/pull/215))
+- **CI and tests:** handle Dependabot updates in PR checks; pin test futures on the stack for Clippy 1.101. ([#178](https://github.com/nanfeng-labs/miju/pull/178)) ([#185](https://github.com/nanfeng-labs/miju/pull/185))
 
 ## [0.3.0](https://github.com/nanfeng-labs/miju/releases/tag/v0.3.0)
 
