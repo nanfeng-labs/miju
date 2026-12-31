@@ -4,6 +4,8 @@
 
 ## [0.4.0](https://github.com/nanfeng-labs/miju/releases/tag/v0.4.0)
 
+- bump: to v0.4.0 ([#219](https://github.com/nanfeng-labs/miju/pull/219))
+
 ### Upgrading to v0.4.0
 
 This release changes the graph workflow join protocol, file storage result records, and several sink, pipe, `Shared`, circuit breaker, and `Monitor` contracts. Check the following before upgrading.
