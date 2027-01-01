@@ -1048,3 +1048,99 @@ impl<A> BackendConfig for TurnSink<A> {
         tower::layer::util::Identity::new()
     }
 }
+
+#[tokio::test]
+async fn publish_contains_panic_payload_whose_drop_panics() {
+    struct PanickingPayload;
+    impl Drop for PanickingPayload {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                panic!("payload drop panicked");
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct PanickingPayloadSink {
+        panics: bool,
+        delivered: Arc<AtomicUsize>,
+        codec: JsonCodec,
+    }
+
+    impl Sink<Task<Vec<u8>>> for PanickingPayloadSink {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            if self.panics {
+                std::panic::panic_any(PanickingPayload)
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _: Task<Vec<u8>>) -> Result<(), Self::Error> {
+            self.delivered.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl WireFormatBackend for PanickingPayloadSink {
+        type Codec = JsonCodec;
+        type Compact = Vec<u8>;
+
+        fn codec(&self) -> &Self::Codec {
+            &self.codec
+        }
+    }
+
+    impl BackendConfig for PanickingPayloadSink {
+        type Args = u32;
+        type Id = RandomId;
+        type Kind = miju_core::backend::finalize::Durable;
+        type Config = ();
+        type Layer = tower::layer::util::Identity;
+
+        fn config(&self) -> &Self::Config {
+            &()
+        }
+
+        fn middleware(&mut self, _: &mut WorkerContext) -> Self::Layer {
+            tower::layer::util::Identity::new()
+        }
+    }
+
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let broadcast = BroadcastFlow::<u32>::new("orders")
+        .subscriber("panics")
+        .subscriber("healthy")
+        .build_with(|name| PanickingPayloadSink {
+            panics: name == "panics",
+            delivered: delivered.clone(),
+            codec: JsonCodec::default(),
+        })
+        .unwrap();
+    let mut publisher = broadcast.publisher();
+
+    let receipt = publisher.publish(7).await.unwrap();
+    assert_eq!(receipt.failures.len(), 1);
+    assert_eq!(receipt.failures[0].subscriber, "panics");
+    assert_eq!(receipt.deliveries.len(), 1);
+    assert_eq!(receipt.deliveries[0].subscriber, "healthy");
+    assert_eq!(delivered.load(Ordering::SeqCst), 1);
+}

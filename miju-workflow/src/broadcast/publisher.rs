@@ -171,7 +171,13 @@ where
                     } else {
                         FailureKind::NotSent
                     };
-                    (kind, panic_error(panic.as_ref()))
+                    let error = panic_error(panic.as_ref());
+                    if let Err(nested) = std::panic::catch_unwind(AssertUnwindSafe(|| drop(panic)))
+                    {
+                        // Dropping this one could panic again, so leak it.
+                        let _leaked = std::mem::ManuallyDrop::new(nested);
+                    }
+                    (kind, error)
                 }
             };
             receipt.failures.push(DeliveryFailure {
