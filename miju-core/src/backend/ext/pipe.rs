@@ -696,7 +696,7 @@ impl Room {
         };
         self.gave_way = gave_way;
         self.note_flush(turns, result.is_ok());
-        Poll::Ready(if user.is_due() || user.has_failed() && result.is_ok() {
+        Poll::Ready(if user.is_due() || turns.has_failed(user) && result.is_ok() {
             turns.finish(user, result)
         } else if result.is_err() && user.sends_batches() {
             // The sink has kept tasks whose sender knows the error. It may get room later.
@@ -815,9 +815,9 @@ impl Room {
         result: Result<(), PipeError>,
     ) -> Result<(), PipeError> {
         self.note_flush(turns, result.is_ok());
-        let result = if user.is_due() || user.has_failed() {
+        let result = if user.is_due() || turns.has_failed(user) {
             turns.finish(user, result)
-        } else if other.is_due() || other.has_failed() {
+        } else if other.is_due() || turns.has_failed(other) {
             // The sink may have kept tasks of the other user, which got their error.
             Ok(())
         } else {
@@ -1295,7 +1295,7 @@ impl<Dst, S> Pipe<Dst, S> {
             }
             Poll::Ready(match operation {
                 Operation::SinkFlush => {
-                    if is_for_room() && !pushed.is_due() && !pushed.has_failed() {
+                    if is_for_room() && !pushed.is_due() && !turns.has_failed(pushed) {
                         if room.full {
                             // Whoever waits for room here flushes the sink.
                             give_way();
@@ -1306,7 +1306,7 @@ impl<Dst, S> Pipe<Dst, S> {
                             room.has_room = false;
                         }
                     }
-                    if room.flushed && !room.gave_way && !pushed.has_failed() {
+                    if room.flushed && !room.gave_way && !turns.has_failed(pushed) {
                         // The sink holds nothing since the last flush.
                         return Poll::Ready(Ok(()));
                     }

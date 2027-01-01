@@ -505,8 +505,8 @@ pub(super) struct Handle {
     id: usize,
     /// It has sent tasks and has not got their result yet.
     due: bool,
-    /// Its last result was an error, so the sink may still hold its tasks.
-    failed: bool,
+    /// Epoch of the failed flush whose leftover tasks the sink may still hold for this handle.
+    failed: Option<u64>,
     /// Another handle has written its tasks, and it has asked neither for a flush nor for
     /// room since. Its next flush has nothing to do, and in a sink without room it may not
     /// end before there is some.
@@ -569,10 +569,6 @@ impl Handle {
 
     pub(super) fn is_due(&self) -> bool {
         self.due
-    }
-
-    pub(super) fn has_failed(&self) -> bool {
-        self.failed
     }
 }
 
@@ -898,9 +894,12 @@ struct State {
     /// Another handle waits for the owner's flush, so the owner sends nothing
     /// more before that flush is complete.
     awaited: bool,
+    /// Incremented on every successful flush so earlier failed-flush markers expire once
+    /// the sink has been flushed clean.
+    flush_epoch: u64,
     /// Results that a handle has not collected yet, an error with what it means for the
-    /// tasks of that handle.
-    settled: HashMap<usize, Result<(), (BoxDynError, Earlier)>>,
+    /// tasks of that handle and the flush epoch of the failure (if it owned the flush).
+    settled: HashMap<usize, Result<(), (BoxDynError, Earlier, Option<u64>)>>,
     /// How many duplicates a handle still needs the result of. They are resolved
     /// before the handle can send, so it does not own the sink at that time.
     following: HashMap<usize, usize>,
@@ -1051,18 +1050,28 @@ impl State {
             return Ok(());
         };
         handle.due = self.following.contains_key(&handle.id);
-        handle.failed = result.is_err();
         handle.written = result.is_ok() && !handle.due;
-        result.map_err(|(error, earlier)| {
-            note_earlier(earlier);
-            let error = error.downcast::<E>();
-            *error.expect("the handles of a sink share its error type")
-        })
+        match result {
+            Ok(()) => {
+                handle.failed = None;
+                Ok(())
+            }
+            Err((error, earlier, failed_epoch)) => {
+                handle.failed = failed_epoch.filter(|&epoch| epoch == self.flush_epoch);
+                note_earlier(earlier);
+                let error = error.downcast::<E>();
+                Err(*error.expect("the handles of a sink share its error type"))
+            }
+        }
     }
 
     /// Records the result of a flush that covered everything in the sink. An
     /// error is left for a handle that has not collected its last one.
-    fn settle(&mut self, handle: usize, result: Result<(), (BoxDynError, Earlier)>) {
+    fn settle(
+        &mut self,
+        handle: usize,
+        result: Result<(), (BoxDynError, Earlier, Option<u64>)>,
+    ) {
         let settled = self.settled.entry(handle).or_insert(Ok(()));
         if settled.is_ok() {
             *settled = result;
@@ -1092,6 +1101,7 @@ impl State {
                         doubt_others: send_id.is_none(),
                         ..Report::default()
                     }),
+                    None,
                 )),
                 DuplicateOutcome::InDoubt => Err((
                     error,
@@ -1100,6 +1110,7 @@ impl State {
                         doubt_others: send_id.is_none(),
                         ..Report::default()
                     }),
+                    None,
                 )),
             };
             self.settle(handle, result);
@@ -1280,6 +1291,7 @@ impl State {
         let has_indirect = std::mem::take(&mut self.has_indirect);
         self.all_in_doubt_up_to = None;
         if !failed {
+            self.flush_epoch = self.flush_epoch.wrapping_add(1);
             self.keep_keys();
             note_earlier(Earlier::Unknown);
             return Earlier::Unknown;
@@ -1442,7 +1454,7 @@ impl Turns {
         Handle {
             id: self.handles.fetch_add(1, Ordering::Relaxed),
             due: false,
-            failed: false,
+            failed: None,
             written: false,
             in_line: false,
             waits: false,
@@ -1527,6 +1539,12 @@ impl Turns {
         matches!(state.owner, Owner::Handle(_)) && !state.may_send(handle, false)
     }
 
+    /// Whether `handle` still has an unrecovered failed flush whose leftover tasks
+    /// have not yet been cleared by a subsequent successful flush.
+    pub(super) fn has_failed(&self, handle: &Handle) -> bool {
+        handle.failed.is_some() && handle.failed == Some(lock(&self.state).flush_epoch)
+    }
+
     /// Completes the flushes that `handle` cannot share a result with, using
     /// `flush` to poll the sink. Returns whether it still has to use the sink itself.
     pub(super) fn poll_turn<E: Error + Send + Sync + 'static>(
@@ -1540,6 +1558,9 @@ impl Turns {
             let mut state = lock(&self.state);
             if purpose != Purpose::Close {
                 state.collect(handle)?;
+            }
+            if handle.failed.is_some_and(|epoch| epoch != state.flush_epoch) {
+                handle.failed = None;
             }
             // It retries a flush, or has nothing to flush.
             let idle = purpose == Purpose::Flush && !handle.due;
@@ -1569,7 +1590,7 @@ impl Turns {
                 // Whoever waits for room here flushes the sink.
                 Owner::Free | Owner::Room
                     if idle
-                        && !handle.failed
+                        && handle.failed.is_none()
                         && state.full.is_some()
                         && !state.has_failed
                         && is_for_room() =>
@@ -1586,7 +1607,7 @@ impl Turns {
                 }
                 // The owner gets its own result. A handle that retries has to go
                 // on, because the sink may still hold its tasks as well.
-                Owner::Handle(_) if idle && !handle.failed => {
+                Owner::Handle(_) | Owner::Leftover if idle && handle.failed.is_none() => {
                     self.relay.leave_line(handle);
                     return Poll::Ready(Ok(false));
                 }
@@ -1619,23 +1640,25 @@ impl Turns {
                     let mut state = lock(&self.state);
                     let dropped = state.owner != owner;
                     let lost = state.flushed(result.is_err());
+                    let epoch = state.flush_epoch;
                     if !dropped {
-                        state.settle(id, result.map_err(|error| (error.into(), lost)));
+                        state.settle(id, result.map_err(|error| (error.into(), lost, Some(epoch))));
                     }
                     self.release();
                 }
                 Owner::Dropped | Owner::Leftover | Owner::Room | Owner::Free => {
                     let mut state = lock(&self.state);
                     let lost = state.flushed(result.is_err());
+                    let epoch = state.flush_epoch;
                     if owner == Owner::Room {
                         state.be_patient();
                     }
                     drop(state);
                     self.release();
-                    if owner == Owner::Leftover && idle && handle.failed {
+                    if owner == Owner::Leftover && idle && handle.failed.is_some() {
                         // It retried what its own failed flush left in the sink.
-                        handle.failed = result.is_err();
-                        if handle.failed {
+                        handle.failed = result.is_err().then_some(epoch);
+                        if handle.failed.is_some() {
                             note_earlier(lost);
                         }
                         self.relay.leave_line(handle);
@@ -1847,16 +1870,18 @@ impl Turns {
     pub(super) fn finish<E>(&self, handle: &mut Handle, result: Result<(), E>) -> Result<(), E> {
         let mut state = lock(&self.state);
         let owner = state.is_owner(handle);
+        let own_failure = handle.failed == Some(state.flush_epoch);
         let lost = state.flushed(result.is_err());
+        let epoch = state.flush_epoch;
         drop(state);
         self.release();
         self.relay.leave_line(handle);
         handle.gives_way = owner && self.relay.others_in_line(handle);
         // Without tasks of its own, the handle can only have retried a flush.
-        let concerned = owner || handle.failed;
+        let concerned = owner || own_failure;
         handle.due = false;
-        handle.failed = concerned && result.is_err();
-        if handle.failed {
+        handle.failed = (concerned && result.is_err()).then_some(epoch);
+        if handle.failed.is_some() {
             note_earlier(lost);
         }
         if concerned { result } else { Ok(()) }
@@ -1870,10 +1895,21 @@ impl Turns {
         result: Result<(), E>,
     ) -> Result<(), E> {
         self.collect(handle)?;
-        // Every task is behind it, so the error of closing is its own.
-        handle.failed = result.is_err();
         handle.written = false;
-        self.finish(handle, result)
+        let mut state = lock(&self.state);
+        let owner = state.is_owner(handle);
+        let lost = state.flushed(result.is_err());
+        let epoch = state.flush_epoch;
+        drop(state);
+        self.release();
+        self.relay.leave_line(handle);
+        handle.gives_way = owner && self.relay.others_in_line(handle);
+        handle.due = false;
+        handle.failed = result.is_err().then_some(epoch);
+        if handle.failed.is_some() {
+            note_earlier(lost);
+        }
+        result
     }
 
     /// Wakes a handle that waits, because the sink may have forgotten it when it was
@@ -2166,7 +2202,7 @@ mod tests {
             gave_way
         };
         let (mut idle, mut failed) = (turns.handle(), turns.handle());
-        failed.failed = true;
+        failed.failed = Some(lock(&turns.state).flush_epoch);
         assert!(!gives_way(&mut idle), "nobody waits");
 
         patience_after(&mut lock(&turns.state), 0);

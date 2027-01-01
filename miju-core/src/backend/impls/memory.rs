@@ -320,7 +320,7 @@ impl<Args> MemorySink<Args> {
         };
         if permit.is_none() && !closes {
             let flushes = operation == Operation::SinkFlush;
-            if flushes && !self.handle.is_due() && !self.handle.has_failed() {
+            if flushes && !self.handle.is_due() && !self.turns.has_failed(&self.handle) {
                 return Poll::Ready(Ok(()));
             }
             // The holder of the permit may be idle, and it does not flush what
