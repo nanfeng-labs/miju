@@ -935,6 +935,13 @@ struct UnflushedKey {
     already_stored: bool,
 }
 
+#[derive(Clone, Copy)]
+enum DuplicateOutcome {
+    Stored,
+    Lost,
+    InDoubt,
+}
+
 /// What is known about the task of a key.
 #[derive(Debug)]
 enum Submitted {
@@ -1065,7 +1072,7 @@ impl State {
     fn settle_duplicates(
         &mut self,
         duplicates: Vec<(usize, Option<NonZeroU64>, BoxDynError)>,
-        stored: bool,
+        outcome: DuplicateOutcome,
     ) {
         for (handle, send_id, error) in duplicates {
             // The entry of a dropped handle is gone.
@@ -1076,19 +1083,33 @@ impl State {
             if *open == 0 {
                 self.following.remove(&handle);
             }
-            let lost = Earlier::Report(Report {
-                lost: send_id.into_iter().collect(),
-                doubt_others: send_id.is_none(),
-                ..Report::default()
-            });
-            self.settle(handle, if stored { Ok(()) } else { Err((error, lost)) });
+            let result = match outcome {
+                DuplicateOutcome::Stored => Ok(()),
+                DuplicateOutcome::Lost => Err((
+                    error,
+                    Earlier::Report(Report {
+                        lost: send_id.into_iter().collect(),
+                        doubt_others: send_id.is_none(),
+                        ..Report::default()
+                    }),
+                )),
+                DuplicateOutcome::InDoubt => Err((
+                    error,
+                    Earlier::Report(Report {
+                        doubt: send_id.into_iter().collect(),
+                        doubt_others: send_id.is_none(),
+                        ..Report::default()
+                    }),
+                )),
+            };
+            self.settle(handle, result);
         }
     }
 
     /// Makes the key of a task that is not stored available again.
     fn release_key(&mut self, key: &str) {
         if let Some(Submitted::Open(duplicates)) = self.keys.remove(key) {
-            self.settle_duplicates(duplicates, false);
+            self.settle_duplicates(duplicates, DuplicateOutcome::Lost);
         }
     }
 
@@ -1105,12 +1126,16 @@ impl State {
     /// Ends the wait for the result of the task with this key, which is not released.
     /// Returns whether somebody still waited.
     fn settle_key(&mut self, key: &str, result: Submitted) -> bool {
-        let stored = matches!(result, Submitted::Stored);
+        let outcome = match result {
+            Submitted::Stored => DuplicateOutcome::Stored,
+            Submitted::InDoubt => DuplicateOutcome::InDoubt,
+            Submitted::Open(_) => unreachable!("cannot settle a key as Open"),
+        };
         let Some(submitted @ Submitted::Open(_)) = self.keys.get_mut(key) else {
             return false;
         };
         if let Submitted::Open(duplicates) = std::mem::replace(submitted, result) {
-            self.settle_duplicates(duplicates, stored);
+            self.settle_duplicates(duplicates, outcome);
         }
         true
     }
@@ -1260,30 +1285,10 @@ impl State {
             return Earlier::Unknown;
         }
         let lower = take_earlier();
-        if let Earlier::Report(ref report) = lower {
-            if !report.kept.is_empty() {
-                let kept: BTreeSet<NonZeroU64> = report.kept.iter().copied().collect();
-                let mut remaining = BTreeMap::new();
-                for (seq, entry) in std::mem::take(&mut self.unflushed) {
-                    if entry.already_stored {
-                        self.settle_key(&entry.key, Submitted::Stored);
-                    } else if kept.contains(&entry.id) {
-                        self.settle_key(&entry.key, Submitted::InDoubt);
-                        remaining.insert(seq, entry);
-                    } else {
-                        self.release_key(&entry.key);
-                    }
-                }
-                self.unflushed = remaining;
-            } else {
-                self.release_keys();
-            }
-        } else {
-            self.release_keys();
-        }
         let from_tls = sent.values().any(|info| info.from_tls);
         match lower {
             Earlier::Unknown | Earlier::Unaffected(_) => {
+                self.release_keys();
                 if sent.is_empty() {
                     return Earlier::Report(Report {
                         doubt_others: true,
@@ -1299,6 +1304,13 @@ impl State {
             }
             Earlier::Report(report) => {
                 if report.from_tls && has_indirect {
+                    for (_, entry) in std::mem::take(&mut self.unflushed) {
+                        if entry.already_stored {
+                            self.settle_key(&entry.key, Submitted::Stored);
+                        } else {
+                            self.settle_key(&entry.key, Submitted::InDoubt);
+                        }
+                    }
                     return Earlier::Report(Report {
                         doubt_others: true,
                         ..Report::default()
@@ -1311,6 +1323,13 @@ impl State {
                     .chain(&report.doubt)
                     .any(|id| sent.contains_key(id));
                 if !relevant {
+                    for (_, entry) in std::mem::take(&mut self.unflushed) {
+                        if entry.already_stored {
+                            self.settle_key(&entry.key, Submitted::Stored);
+                        } else {
+                            self.settle_key(&entry.key, Submitted::InDoubt);
+                        }
+                    }
                     return Earlier::Report(Report {
                         doubt: sent.keys().copied().collect(),
                         doubt_others: true,
@@ -1330,9 +1349,17 @@ impl State {
                         }
                     }
                 }
-                // Tasks kept in a lower layer's buffer become leftover whose result is discarded.
+                let mut kept_set = BTreeSet::new();
+                for id in report.kept {
+                    if sent.contains_key(&id) && !lost_set.contains(&id) {
+                        kept_set.insert(id);
+                    }
+                }
+                // Tasks kept in a lower layer's buffer become leftover whose result is discarded
+                // for outer callers, while this layer keeps tracking them until that leftover
+                // flushes.
                 let mut doubt_set = BTreeSet::new();
-                for id in report.doubt.into_iter().chain(report.kept) {
+                for id in report.doubt.into_iter().chain(kept_set.iter().copied()) {
                     if sent.contains_key(&id) && !lost_set.contains(&id) {
                         doubt_set.insert(id);
                     }
@@ -1340,10 +1367,40 @@ impl State {
                 for (id, info) in &sent {
                     if !lost_set.contains(id)
                         && (report.doubt_others
+                            || has_untracked
                             || !info.direct
                             || first_lost_seq.is_some_and(|first| info.seq > first))
                     {
                         doubt_set.insert(*id);
+                    }
+                }
+                let mut remaining = BTreeMap::new();
+                for (seq, entry) in std::mem::take(&mut self.unflushed) {
+                    if entry.already_stored {
+                        self.settle_key(&entry.key, Submitted::Stored);
+                    } else if lost_set.contains(&entry.id) {
+                        self.release_key(&entry.key);
+                    } else if kept_set.contains(&entry.id) {
+                        self.settle_key(&entry.key, Submitted::InDoubt);
+                        remaining.insert(seq, entry);
+                    } else if doubt_set.contains(&entry.id)
+                        || report.doubt_others
+                        || has_untracked
+                        || !entry.direct
+                        || first_lost_seq.is_some_and(|first| seq >= first)
+                    {
+                        self.settle_key(&entry.key, Submitted::InDoubt);
+                    } else {
+                        self.settle_key(&entry.key, Submitted::Stored);
+                    }
+                }
+                self.unflushed = remaining;
+                for id in &kept_set {
+                    if let Some(info) = sent.get(id) {
+                        if !info.direct {
+                            self.has_indirect = true;
+                        }
+                        self.sent.insert(*id, *info);
                     }
                 }
                 Earlier::Report(Report {
@@ -1658,6 +1715,16 @@ impl Turns {
             handle.asked_for_room();
             lock(&self.state).has_room = matches!(answer, Poll::Ready(Ok(())));
             if answer.is_ready() {
+                if matches!(answer, Poll::Ready(Err(_))) {
+                    let earlier = clone_earlier();
+                    let mut state = lock(&self.state);
+                    match earlier {
+                        Earlier::Unknown => state.release_keys(),
+                        other => state.refused(None, other),
+                    }
+                    drop(state);
+                    self.release();
+                }
                 self.answered();
                 return answer;
             }
@@ -1890,12 +1957,6 @@ impl Turns {
                 Submission::Duplicate
             }
         })
-    }
-
-    /// Releases the keys of the owner's unflushed tasks after an error that is
-    /// not the result of a flush, so that the tasks can be sent again.
-    pub(super) fn release_keys(&self) {
-        lock(&self.state).release_keys();
     }
 }
 

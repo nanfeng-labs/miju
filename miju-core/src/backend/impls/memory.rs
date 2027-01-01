@@ -361,10 +361,6 @@ impl<Args> MemorySink<Args> {
                     let result = ready!(turns.poll_room(handle, &mut **sink, cx));
                     if result.is_ok() {
                         self.ready = permit;
-                    } else {
-                        // The sink may have lost accepted tasks. Without their keys a
-                        // retry is not dropped as a duplicate of a task never stored.
-                        turns.release_keys();
                     }
                     result
                 }
