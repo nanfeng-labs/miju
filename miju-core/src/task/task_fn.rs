@@ -159,14 +159,15 @@
 
 use crate::backend::finalize::FinalizeBackend;
 use crate::backend::{Backend, BackendConfig};
+use crate::contain::{Contained, drop_contained};
 use crate::error::BoxDynError;
 use crate::task::Task;
 use crate::worker::service::{IntoWorkerService, WorkerService};
 use futures_util::FutureExt;
-use futures_util::future::Map;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
+use std::pin::Pin;
 use std::task::{Context, Poll};
 use tower_service::Service;
 
@@ -236,8 +237,32 @@ impl<T, Args, FnArgs> fmt::Debug for TaskFn<T, Args, FnArgs> {
     }
 }
 
-/// The Future returned from [`TaskFn`] service.
-type FnFuture<F, O, R, E> = Map<F, fn(O) -> std::result::Result<R, E>>;
+/// The future returned by a zero-extractor [`TaskFn`] service.
+#[pin_project::pin_project]
+pub struct TaskFnFuture<F> {
+    #[pin]
+    fut: Contained<F>,
+}
+
+impl<F> fmt::Debug for TaskFnFuture<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskFnFuture")
+            .field("fut", &std::any::type_name::<F>())
+            .finish()
+    }
+}
+
+impl<F, R> Future for TaskFnFuture<F>
+where
+    F: Future,
+    F::Output: IntoResponse<Output = R>,
+{
+    type Output = Result<R, BoxDynError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.project().fut.poll(cx).map(F::Output::into_response)
+    }
+}
 
 macro_rules! impl_service_fn {
     ($($K:ident),+) => {
@@ -265,13 +290,20 @@ macro_rules! impl_service_fn {
                 #[allow(non_snake_case)]
                 let fut = async move {
                     #[allow(clippy::double_parens)]
-                    let results: Result<($($K),+), BoxDynError> = { Ok(($($K::from_request(&task).await.map_err(|e| Box::new(e) as BoxDynError)?),+)) };
+                    let results: Result<($($K),+), BoxDynError> = {
+                        Ok(($(Contained::new($K::from_request(&task)).await.map_err(|e| Box::new(e) as BoxDynError)?),+))
+                    };
                     match results {
                         Ok(($($K),+)) => {
                             let req = task.args;
-                            (svc)(req, $($K),+).map(F::Output::into_response).await
+                            let inner = (svc)(req, $($K),+);
+                            drop_contained(svc);
+                            Contained::new(inner).await.into_response()
                         }
-                        Err(e) => Err(e),
+                        Err(e) => {
+                            drop_contained(svc);
+                            Err(e)
+                        }
                     }
                 };
                 fut.boxed()
@@ -318,16 +350,16 @@ where
 {
     type Response = R;
     type Error = BoxDynError;
-    type Future = FnFuture<F, F::Output, R, BoxDynError>;
+    type Future = TaskFnFuture<F>;
 
     fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, task: Task<Args>) -> Self::Future {
-        let fut = (self.f)(task.args);
-
-        fut.map(F::Output::into_response)
+        TaskFnFuture {
+            fut: Contained::new((self.f)(task.args)),
+        }
     }
 }
 

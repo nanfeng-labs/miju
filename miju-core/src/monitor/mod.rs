@@ -151,7 +151,7 @@ use std::{
 };
 
 use futures_util::{
-    Future, FutureExt, StreamExt,
+    Future, FutureExt, Stream, StreamExt,
     future::{BoxFuture, Either, Shared, pending, select},
     stream::FuturesUnordered,
 };
@@ -186,12 +186,37 @@ type ShouldRestart =
     Arc<RwLock<Option<Box<dyn Fn(&WorkerContext, &WorkerError) -> bool + 'static + Send + Sync>>>>;
 
 #[pin_project::pin_project]
+struct RunWorker<S> {
+    #[pin]
+    stream: S,
+}
+
+impl<S, T> Future for RunWorker<S>
+where
+    S: Stream<Item = Result<T, WorkerError>>,
+{
+    type Output = Result<(), WorkerError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut stream = self.project().stream;
+        loop {
+            match stream.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
+                Poll::Ready(Some(Ok(_))) => {}
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+#[pin_project::pin_project]
 /// A worker that is monitored by the `Monitor`.
 struct MonitoredWorker {
-    factory: WorkerFactory,
+    factory: Contained<WorkerFactory>,
     worker: WorkerContext,
     #[pin]
-    fut: Option<BoxSyncFuture<Result<(), WorkerError>>>,
+    fut: Option<Contained<BoxSyncFuture<Result<(), WorkerError>>>>,
     should_restart: ShouldRestart,
 }
 
@@ -216,9 +241,13 @@ impl Future for MonitoredWorker {
 
             // There is no future to poll.
             if this.fut.is_none() {
-                let fut = (this.factory)(worker);
+                let factory = this
+                    .factory
+                    .get_ref()
+                    .expect("dropped only with the worker");
+                let fut = (factory)(worker);
                 debug!(name = ?_name, "created new future");
-                this.fut.set(Some(fut.into()));
+                this.fut.set(Some(Contained::new(fut.into())));
             }
 
             // Worker is running but shutdown has been called
@@ -239,6 +268,7 @@ impl Future for MonitoredWorker {
                 .as_mut()
                 .get_mut()
                 .as_mut()
+                .and_then(Contained::get_mut)
                 .expect("future was just set above; this should be unreachable");
 
             let poll_result =
@@ -260,10 +290,13 @@ impl Future for MonitoredWorker {
 
             match poll_result {
                 Ok(Poll::Pending) => return Poll::Pending,
-                Ok(Poll::Ready(Ok(()))) => return Poll::Ready(Ok(())),
+                Ok(Poll::Ready(Ok(()))) => {
+                    drop(this.fut.as_mut().get_mut().take());
+                    return Poll::Ready(Ok(()));
+                }
                 Ok(Poll::Ready(Err(error))) | Err(error) => {
                     warn!(name = ?_name, ?error, "worker future ended with error");
-                    let _fut = this.fut.as_mut().get_mut().take();
+                    drop(this.fut.as_mut().get_mut().take());
 
                     let should_restart = match this.should_restart.read() {
                         Ok(guard) => guard,
@@ -316,7 +349,7 @@ impl Future for MonitoredWorker {
 /// A monitor for coordinating and managing a collection of workers.
 #[derive(Default)]
 pub struct Monitor {
-    workers: Vec<MonitoredWorker>,
+    workers: Vec<Contained<MonitoredWorker>>,
     terminator: Option<Shared<BoxFuture<'static, ()>>>,
     shutdown: Shutdown,
     event_handler: EventHandlerBuilder,
@@ -357,17 +390,8 @@ impl Monitor {
             Task<<FB as BackendConfig>::Args>,
         >>::Response: Send + Sync + 'static,
     {
-        let mut stream = worker.stream();
-        async move {
-            loop {
-                match stream.next().await {
-                    Some(Err(e)) => return Err(e),
-                    None => return Ok(()),
-                    _ => (),
-                }
-            }
-        }
-        .boxed()
+        let stream = worker.stream();
+        RunWorker { stream }.boxed()
     }
     /// Registers a worker into the monitor registry.
     ///
@@ -432,13 +456,13 @@ impl Monitor {
             });
             ctx.shutdown = shutdown;
             let c = ctx.clone();
-            let fut = Self::run_worker(w).into();
+            let fut = Contained::new(Self::run_worker(w).into());
             (Some(fut), c)
         };
 
         let worker = MonitoredWorker {
             fut,
-            factory: Box::new(move |worker| {
+            factory: Contained::new(Box::new(move |worker| {
                 let mut new_worker = factory(worker.restarts());
 
                 // Publish the factory's name to every retained context before restarting.
@@ -449,11 +473,11 @@ impl Monitor {
                 new_worker.context = worker.clone();
 
                 (Self::run_worker(new_worker)) as _
-            }),
+            })),
             worker,
             should_restart: self.should_restart.clone(),
         };
-        self.workers.push(worker);
+        self.workers.push(Contained::new(worker));
         self
     }
 
@@ -616,13 +640,13 @@ impl Monitor {
     }
 
     async fn run_all_workers(
-        workers: Vec<MonitoredWorker>,
+        workers: Vec<Contained<MonitoredWorker>>,
         shutdown: Shutdown,
         errors: &mut Vec<MonitoredWorkerError>,
     ) -> Result<(), MonitorError> {
         // `FuturesUnordered` only polls a worker whose waker fired, so every shutdown path
         // must wake the workers explicitly; `MonitorContext::shutdown` does that.
-        let mut workers = FuturesUnordered::from_iter(workers.into_iter().map(Contained::new));
+        let mut workers = FuturesUnordered::from_iter(workers);
         while let Some(result) = workers.next().await {
             if let Err(error) = result {
                 errors.push(error);
@@ -716,7 +740,11 @@ impl Monitor {
     pub fn context(&self) -> MonitorContext {
         MonitorContext {
             shutdown: self.shutdown.clone(),
-            workers: self.workers.iter().map(|w| w.worker.clone()).collect(),
+            workers: self
+                .workers
+                .iter()
+                .filter_map(|w| w.get_ref().map(|w| w.worker.clone()))
+                .collect(),
         }
     }
 }

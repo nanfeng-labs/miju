@@ -168,7 +168,7 @@ where
         let fut = self.service.call(req);
 
         Box::pin(async move {
-            fut.await.map_err(|e| {
+            crate::contain::Contained::new(fut).await.map_err(|e| {
                 let boxed_error: BoxDynError = e.into();
                 boxed_error
             })
