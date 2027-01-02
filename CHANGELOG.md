@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- fix: resolve P1 sink/pipe bugs and complete Contained coverage ([#220](https://github.com/nanfeng-labs/miju/pull/220))
+
 ## [0.4.0](https://github.com/nanfeng-labs/miju/releases/tag/v0.4.0)
 
 - bump: to v0.4.0 ([#219](https://github.com/nanfeng-labs/miju/pull/219))
