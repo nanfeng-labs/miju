@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- fix: resolve core, middleware, storage, and workflow bugs for v0.4.2 ([#223](https://github.com/nanfeng-labs/miju/pull/223))
+
 ## [0.4.1](https://github.com/nanfeng-labs/miju/releases/tag/v0.4.1)
 
 - bump: to v0.4.1 ([#222](https://github.com/nanfeng-labs/miju/pull/222))

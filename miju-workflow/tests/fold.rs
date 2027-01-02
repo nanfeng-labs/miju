@@ -373,7 +373,10 @@ fn fold_metadata_round_trips_and_preserves_initialization_fallback() {
     for value in ["", "invalid", "collection"] {
         let mut metadata = MetadataStore::new();
         metadata.insert("miju_workflow.fold.state", value).unwrap();
-        assert_eq!(FoldState::extract(&metadata).unwrap(), FoldState::Init);
+        assert!(matches!(
+            FoldState::extract(&metadata),
+            Err(FoldStateError::InvalidState(actual)) if actual == value
+        ));
     }
 }
 

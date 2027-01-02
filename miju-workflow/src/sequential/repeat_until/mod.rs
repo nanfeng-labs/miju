@@ -165,12 +165,19 @@ where
     }
 
     fn call(&mut self, task: Task<B::Compact>) -> Self::Future {
-        let state: RepeaterState = Metadata::extract(task.metadata()).unwrap_or_default();
+        let mut repeater = self.repeater.clone();
+        std::mem::swap(&mut self.repeater, &mut repeater);
+        let state: RepeaterState = match Metadata::extract(task.metadata()) {
+            Ok(state) => state,
+            Err(err) => {
+                drop(repeater);
+                return async move { Err(miju_core::error::AbortError::new(err).into()) }.boxed();
+            }
+        };
         let mut ctx =
             task.data().get::<StepContext<B>>().cloned().expect(
                 "StepContext missing, Did you call the repeater outside of a workflow step?",
             );
-        let mut repeater = self.repeater.clone();
         let codec = ctx.backend.codec().clone();
 
         (async move {
@@ -239,9 +246,8 @@ where
 /// Metadata describing progress through one repeat step.
 ///
 /// Missing entries represent zero iterations and no predecessor. Extracting
-/// malformed entries returns an error; the repeat service itself falls back to
-/// the default state on that error. A `Meta<RepeaterState>` handler argument still
-/// reports the malformed metadata as an extraction error.
+/// malformed entries returns an error, and the repeat service rejects tasks
+/// with malformed repeat metadata instead of resetting `iterations` to zero.
 /// Previous IDs use tagged JSON with `miju_workflow.repeater.task_id_encoding = 1`;
 /// marker-free legacy IDs continue to use displayed-ID parsing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -360,7 +366,7 @@ where
     B::Compact: Send + 'static,
     Input: Send + Sync + 'static, // We don't need Clone because decoding just needs a reference
     Res: Serialize + Send + Sync + 'static,
-    S: Step<Input, B> + Send + 'static,
+    S: Step<Res, B> + Send + 'static,
     B::Id: FromStr + Display + Sync,
 {
     type Response = Res;

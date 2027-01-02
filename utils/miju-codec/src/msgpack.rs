@@ -1,4 +1,9 @@
-//! MessagePack encoding through Serde, with structs encoded as positional arrays.
+//! MessagePack encoding through Serde.
+//!
+//! [`MsgPackCodec`] encodes structs as positional arrays, which is compact but
+//! incompatible with `#[serde(skip_serializing_if = "...")]`. Use
+//! [`MsgPackNamedCodec`] (or [`MsgPackCodec::named`]) when structs skip optional
+//! fields during serialization.
 //!
 //! Decoding returns the first value and accepts trailing bytes.
 //!
@@ -15,9 +20,36 @@
 use miju_core::backend::codec::Codec;
 use serde::{Deserialize, Serialize};
 
-/// MsgPack encoding and decoding
+/// MsgPack encoding and decoding (positional struct arrays).
+///
+/// Structs using `#[serde(skip_serializing_if = "...")]` must use
+/// [`MsgPackNamedCodec`] instead to avoid decode errors or shifted fields.
 #[derive(Debug, Clone, Default)]
 pub struct MsgPackCodec;
+
+impl MsgPackCodec {
+    /// Returns a MessagePack codec that encodes structs as named maps.
+    #[must_use]
+    pub const fn named() -> MsgPackNamedCodec {
+        MsgPackNamedCodec
+    }
+}
+
+/// MsgPack encoding and decoding using named map fields for structs.
+#[derive(Debug, Clone, Default)]
+pub struct MsgPackNamedCodec;
+
+impl<T: Serialize + for<'de> Deserialize<'de>> Codec<T> for MsgPackNamedCodec {
+    type Compact = Vec<u8>;
+    type Error = MsgPackCodecError;
+    fn encode(&self, input: &T) -> Result<Vec<u8>, Self::Error> {
+        Ok(rmp_serde::to_vec_named(input)?)
+    }
+
+    fn decode(&self, compact: &Vec<u8>) -> Result<T, Self::Error> {
+        Ok(rmp_serde::from_slice(compact)?)
+    }
+}
 
 /// Errors that can occur during MsgPack encoding/decoding
 #[derive(thiserror::Error, Debug)]
@@ -100,5 +132,26 @@ mod tests {
             MsgPackCodec.encode(&FailingValue),
             Err(MsgPackCodecError::EncodeError(_))
         ));
+    }
+
+    #[test]
+    fn named_codec_round_trips_skip_serializing_if() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq)]
+        struct OptionalFields {
+            #[serde(skip_serializing_if = "Option::is_none", default)]
+            first: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none", default)]
+            second: Option<u32>,
+            present: bool,
+        }
+
+        let original = OptionalFields {
+            first: None,
+            second: Some(9),
+            present: true,
+        };
+        let encoded = MsgPackCodec::named().encode(&original).unwrap();
+        let decoded: OptionalFields = MsgPackNamedCodec.decode(&encoded).unwrap();
+        assert_eq!(original, decoded);
     }
 }

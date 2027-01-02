@@ -23,7 +23,7 @@ use tower_layer::Layer;
 use tower_service::Service;
 
 use crate::{
-    error::{AbortError, BoxDynError, DeferredError, RetryAfterError, WorkerStateError},
+    error::{AbortError, BoxDynError, DeferredError, WorkerStateError},
     task::{
         Task,
         attempt::Attempt,
@@ -290,8 +290,12 @@ impl TaskLifecycleError {
     ///
     /// The rejected copy never ran, so result-recording layers skip it and leave
     /// the running execution's result as the only one recorded for that ID.
-    pub(crate) fn is_duplicate(error: &BoxDynError) -> bool {
-        matches!(error.downcast_ref::<Self>(), Some(Self::Duplicate))
+    #[must_use]
+    pub fn is_duplicate(error: &BoxDynError) -> bool {
+        matches!(
+            crate::error::find_in_source_chain::<Self>(error.as_ref()),
+            Some(Self::Duplicate)
+        )
     }
 }
 
@@ -345,15 +349,18 @@ where
             Poll::Ready(res) => {
                 let new_status = match res {
                     Ok(_) => Status::Done,
-                    Err(ref e) => match e {
-                        e if e.downcast_ref::<AbortError>().is_some() => Status::Killed,
-                        e if (e.downcast_ref::<RetryAfterError>().is_some()
-                            || e.downcast_ref::<DeferredError>().is_some()) =>
+                    Err(ref e) => {
+                        if crate::error::find_abort_error(e.as_ref()).is_some() {
+                            Status::Killed
+                        } else if crate::error::find_retry_after(e.as_ref()).is_some()
+                            || crate::error::find_in_source_chain::<DeferredError>(e.as_ref())
+                                .is_some()
                         {
                             Status::Pending
+                        } else {
+                            Status::Failed
                         }
-                        _ => Status::Failed,
-                    },
+                    }
                 };
 
                 #[cfg(feature = "task-context")]
@@ -389,6 +396,7 @@ impl<Fut> PinnedDrop for LifecycleFuture<Fut> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::RetryAfterError;
     #[cfg(feature = "task-context")]
     use crate::task::context::TerminalState;
     use crate::{

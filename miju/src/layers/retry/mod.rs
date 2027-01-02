@@ -97,9 +97,8 @@
 //!
 //! # Converted errors and shutdown
 //!
-//! Both policies recognize [`AbortError`] directly and inside [`BoxDynError`].
-//! For other error wrappers, use `retry_if` to inspect the error and decide
-//! whether it should be retried.
+//! Both policies recognize [`AbortError`] directly, inside [`BoxDynError`],
+//! and anywhere in an error's [`source`](std::error::Error::source) chain.
 //!
 //! Shutdown is checked when deciding on a retry. If a worker stops during an
 //! already scheduled backoff, that wait is allowed to finish. When polled for
@@ -107,7 +106,7 @@
 //! without executing the task again. Bound the worker's run future when shutdown
 //! requires a deadline.
 
-use miju_core::error::{AbortError, BoxDynError};
+use miju_core::error::{AbortError, BoxDynError, find_abort_error};
 
 use miju_core::task::Task;
 use miju_core::task::builder::TaskBuilder;
@@ -198,6 +197,17 @@ impl RetryAttempts {
     }
 }
 
+/// Checks whether `err` is an [`AbortError`] directly or through its source chain.
+fn is_abort_error(err: &dyn Any) -> bool {
+    if err.downcast_ref::<AbortError>().is_some() {
+        return true;
+    }
+    if let Some(boxed) = err.downcast_ref::<BoxDynError>() {
+        return find_abort_error(boxed.as_ref()).is_some();
+    }
+    false
+}
+
 /// Retries a task with backoff
 #[derive(Clone, Debug)]
 pub struct BackoffRetryPolicy<B> {
@@ -259,14 +269,7 @@ where
             Err(_) if self.retries == 0 => None,
             Err(_) if status == Status::Killed => None,
             // Helps handle the case where the user explicitly wants to abort retries
-            Err(err) if (err as &dyn Any).downcast_ref::<AbortError>().is_some() => None,
-            Err(err)
-                if (err as &dyn Any)
-                    .downcast_ref::<BoxDynError>()
-                    .is_some_and(|error| error.is::<AbortError>()) =>
-            {
-                None
-            }
+            Err(err) if is_abort_error(err as &dyn Any) => None,
 
             Err(_) => {
                 let attempt = RetryAttempts::failed(req)?;
@@ -354,14 +357,7 @@ where
             }
             Err(_) if self.retries == 0 => None,
             Err(_) if status == Status::Killed => None,
-            Err(err) if (err as &dyn Any).downcast_ref::<AbortError>().is_some() => None,
-            Err(err)
-                if (err as &dyn Any)
-                    .downcast_ref::<BoxDynError>()
-                    .is_some_and(|error| error.is::<AbortError>()) =>
-            {
-                None
-            }
+            Err(err) if is_abort_error(err as &dyn Any) => None,
             Err(_) => {
                 let attempt = RetryAttempts::failed(req)?;
                 (self.retries >= attempt).then(|| {

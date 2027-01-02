@@ -184,12 +184,20 @@ fn construction_and_optional_metadata_preserve_current_initial_flag_defaults() {
         &GraphFlowContext::extract(&required_metadata()).unwrap(),
         &expected,
     );
-    for value in ["true", "invalid", "", "FALSE"] {
+    let mut metadata = required_metadata();
+    metadata
+        .insert("miju_workflow.graph.is_initial", "true")
+        .unwrap();
+    assert!(GraphFlowContext::extract(&metadata).unwrap().is_initial);
+    for value in ["invalid", "", "FALSE"] {
         let mut metadata = required_metadata();
         metadata
             .insert("miju_workflow.graph.is_initial", value)
             .unwrap();
-        assert!(GraphFlowContext::extract(&metadata).unwrap().is_initial);
+        assert!(matches!(
+            GraphFlowContext::extract(&metadata),
+            Err(GraphFlowContextError::ParseIsInitial(_))
+        ));
     }
     let mut metadata = required_metadata();
     metadata

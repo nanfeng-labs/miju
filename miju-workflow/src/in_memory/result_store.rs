@@ -39,6 +39,29 @@ impl ResultStore {
         self.results.get(task_id).map(|a| a.clone())
     }
 
+    /// Remove and return the stored result for a task, if present.
+    #[must_use]
+    pub fn remove(&self, task_id: &TaskId) -> Option<TaskResult<serde_json::Value>> {
+        self.results.remove(task_id).map(|(_, v)| v)
+    }
+
+    /// Remove all stored results.
+    pub fn clear(&self) {
+        self.results.clear();
+    }
+
+    /// Returns the number of stored results.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.results.len()
+    }
+
+    /// Returns `true` if no results are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.results.is_empty()
+    }
+
     /// Register or replace the waker associated with a result stream.
     pub fn register_waker(&self, id: WaitId, waker: &Waker) {
         self.wakers.insert(id, waker.clone());

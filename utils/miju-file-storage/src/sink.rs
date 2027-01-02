@@ -30,14 +30,17 @@ impl<A: Adapter + Unpin, Args: Unpin> Sink<Task<Value>> for FileStorage<Args, A>
                 .build();
         }
 
+        let task_id = item.task_id().unwrap().clone();
+        let typed_task_id = !matches!(task_id, TaskId::Int(_) | TaskId::String(_));
         let entry = RawTask {
-            task_id: item.task_id().unwrap().clone(),
+            task_id,
             ctx: item.metadata().clone(),
             args: item.args,
             result: None,
             null_result: false,
             idempotency_key,
             attempt: 0,
+            typed_task_id,
         };
         let this = self.get_mut();
         let mut entries = this

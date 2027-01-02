@@ -61,10 +61,10 @@
 //!     });
 //! ```
 //!
-//! Errors returned by a hook are propagated as backend errors and can prevent
-//! the corresponding lifecycle transition from completing. After a hook returns
-//! an error, stop polling that wrapper: its completed future remains stored.
-//! Cloning a wrapper resets its hook state, so the clone runs the hook again.
+//! Errors returned by a hook are propagated as backend errors and reset the
+//! hook state to `Pending`, so polling the wrapper again retries the hook
+//! instead of resuming a completed `async` future. Cloning a wrapper also
+//! starts from `Pending`, so the clone runs the hook independently.
 //!
 //! [`BackendExt`]: super::BackendExt
 use std::{
@@ -121,7 +121,10 @@ impl<E> HookState<E> {
         if let Self::Running(fut) = self {
             match fut.poll_unpin(cx) {
                 Poll::Ready(Ok(())) => *self = Self::Done,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) => {
+                    *self = Self::Pending;
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Pending => return Poll::Pending,
             }
         }
@@ -135,30 +138,39 @@ type FnHandler<B, Err> =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::{FutureExt, future::poll_fn, task::noop_waker_ref};
+    use futures_util::{FutureExt, task::noop_waker_ref};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn failed_hook_retains_future_for_subsequent_poll() {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let counted = polls.clone();
+    fn failed_async_hook_resets_to_pending_without_panicking() {
+        let calls = Arc::new(AtomicUsize::new(0));
         let mut state = HookState::Pending;
         let mut cx = Context::from_waker(noop_waker_ref());
-        let result = state.poll_hook(&mut cx, || {
+        let first = state.poll_hook(&mut cx, || {
+            let calls = calls.clone();
             BoxSyncFuture::new(
-                poll_fn(move |_| {
-                    counted.fetch_add(1, Ordering::Relaxed);
-                    Poll::Ready(Err::<(), _>("failed"))
-                })
+                async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Err::<(), _>("failed")
+                }
                 .boxed(),
             )
         });
-        assert_eq!(result, Poll::Ready(Err("failed")));
-        assert!(matches!(state, HookState::Running(_)));
-        assert_eq!(
-            state.poll_hook(&mut cx, || panic!("factory invoked twice")),
-            Poll::Ready(Err("failed"))
-        );
-        assert_eq!(polls.load(Ordering::Relaxed), 2);
+        assert_eq!(first, Poll::Ready(Err("failed")));
+        assert!(matches!(state, HookState::Pending));
+
+        let second = state.poll_hook(&mut cx, || {
+            let calls = calls.clone();
+            BoxSyncFuture::new(
+                async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok::<(), _>(())
+                }
+                .boxed(),
+            )
+        });
+        assert_eq!(second, Poll::Ready(Ok(())));
+        assert!(matches!(state, HookState::Done));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }

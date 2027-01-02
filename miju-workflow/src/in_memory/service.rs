@@ -49,6 +49,43 @@ pub struct StoreResultsService<S> {
     store: Arc<ResultStore>,
 }
 
+/// Drops the wrapped future inside `catch_unwind` so a panicking destructor
+/// cannot unwind out of `StoreResultsService`'s future drop (including when
+/// dropped unpolled or cancelled mid-flight).
+struct DropContainedFuture<F> {
+    inner: Option<Pin<Box<F>>>,
+}
+
+impl<F> DropContainedFuture<F> {
+    fn new(future: F) -> Self {
+        Self {
+            inner: Some(Box::pin(future)),
+        }
+    }
+
+    fn as_mut(&mut self) -> Option<Pin<&mut F>> {
+        self.inner.as_mut().map(Pin::as_mut)
+    }
+}
+
+impl<F> Drop for DropContainedFuture<F> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(inner);
+            })) {
+                if let Err(nested) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        drop(payload);
+                    }))
+                {
+                    let _leaked = std::mem::ManuallyDrop::new(nested);
+                }
+            }
+        }
+    }
+}
+
 impl<S, Args, Res> Service<Task<Args>> for StoreResultsService<S>
 where
     S: Service<Task<Args>, Response = Res>,
@@ -65,15 +102,27 @@ where
     }
 
     fn call(&mut self, task: Task<Args>) -> Self::Future {
-        let task_id = task.task_id().cloned().unwrap();
+        let Some(task_id) = task.task_id().cloned() else {
+            return Box::pin(async {
+                Err(miju_core::worker::lifecycle::TaskLifecycleError::MissingTaskId.into())
+            });
+        };
         let attempt = task.raw_attempt().clone();
         let status = task.raw_status().clone();
         let store = Arc::clone(&self.store);
 
-        let future = self.service.call(task);
+        let mut inner = DropContainedFuture::new(self.service.call(task));
 
         Box::pin(async move {
-            let res: Result<_, BoxDynError> = future.await.map_err(Into::into).and_then(|o| {
+            let outcome = std::future::poll_fn(|cx| {
+                inner
+                    .as_mut()
+                    .expect("inner future polled after completion")
+                    .poll(cx)
+            })
+            .await;
+            drop(inner);
+            let res: Result<_, BoxDynError> = outcome.map_err(Into::into).and_then(|o| {
                 let value = serde_json::to_value(&o)?;
                 Ok((o, value))
             });
@@ -99,13 +148,24 @@ where
                     Ok(o)
                 }
                 Err(error) => {
+                    if miju_core::worker::lifecycle::TaskLifecycleError::is_duplicate(&error) {
+                        return Err(error);
+                    }
+                    let current = status.load();
+                    let stored_status = match current {
+                        miju_core::task::status::Status::Done
+                        | miju_core::task::status::Status::Running => {
+                            miju_core::task::status::Status::Failed
+                        }
+                        other => other,
+                    };
                     let value = error.to_string();
                     store.insert(
                         task_id.clone(),
                         TaskResult {
                             task_id,
                             attempt: attempt.current(),
-                            status: status.load(),
+                            status: stored_status,
                             result: Err(value),
                         },
                     );

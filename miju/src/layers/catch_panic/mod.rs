@@ -215,14 +215,14 @@ where
         match std::panic::catch_unwind(AssertUnwindSafe(|| self.service.call(task))) {
             Ok(future) => CatchPanicFuture {
                 kind: Kind::Future {
-                    future: AssertUnwindSafe(future).catch_unwind(),
+                    future: Some(Box::pin(AssertUnwindSafe(future).catch_unwind())),
                     panic_handler: Some(self.on_panic.clone()),
                 },
                 _marker: std::marker::PhantomData,
             },
             Err(panic_err) => CatchPanicFuture {
                 kind: Kind::Panicked {
-                    panic_err: Some(panic_err),
+                    panic_err: PayloadGuard(Some(panic_err)),
                     panic_handler: Some(self.on_panic.clone()),
                 },
                 _marker: std::marker::PhantomData,
@@ -231,25 +231,56 @@ where
     }
 }
 
+struct PayloadGuard(Option<Box<dyn Any + Send + 'static>>);
+
+impl Drop for PayloadGuard {
+    fn drop(&mut self) {
+        if let Some(payload) = self.0.take() {
+            drop_payload(payload);
+        }
+    }
+}
+
 #[pin_project::pin_project(project = KindProj)]
 enum Kind<F, T> {
     Panicked {
-        panic_err: Option<Box<dyn Any + Send + 'static>>,
+        panic_err: PayloadGuard,
         panic_handler: Option<T>,
     },
     Future {
-        #[pin]
-        future: CatchUnwind<AssertUnwindSafe<F>>,
+        future: Option<Pin<Box<CatchUnwind<AssertUnwindSafe<F>>>>>,
         panic_handler: Option<T>,
     },
 }
 
 /// A wrapper that catches panics during execution
-#[pin_project::pin_project]
+#[pin_project::pin_project(PinnedDrop)]
 pub struct CatchPanicFuture<Fut, F, Err> {
     #[pin]
     kind: Kind<Fut, F>,
     _marker: std::marker::PhantomData<Err>,
+}
+
+#[pin_project::pinned_drop]
+impl<Fut, F, Err> PinnedDrop for CatchPanicFuture<Fut, F, Err> {
+    fn drop(self: Pin<&mut Self>) {
+        // Contain destructor panics when outer layers (such as retry/timeout)
+        // drop an in-flight future during polling.
+        if let KindProj::Future {
+            future,
+            panic_handler,
+        } = self.project().kind.project()
+        {
+            let handler = panic_handler.take();
+            let fut = future.take();
+            if let Err(nested) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                drop(fut);
+                drop(handler);
+            })) {
+                let _leaked = std::mem::ManuallyDrop::new(nested);
+            }
+        }
+    }
 }
 
 impl<Fut, F, Err> fmt::Debug for CatchPanicFuture<Fut, F, Err> {
@@ -294,26 +325,31 @@ where
                 let mut panic_handler = panic_handler
                     .take()
                     .expect("future polled after completion");
-                let panic_err = panic_err.take().expect("future polled after completion");
-                let error = panic_handler(&panic_err).into();
-                drop_payload(panic_err);
+                let payload = panic_err.0.take().expect("future polled after completion");
+                let payload = PayloadGuard(Some(payload));
+                let error = panic_handler(payload.0.as_ref().unwrap()).into();
+                drop(payload);
                 Poll::Ready(Err(error))
             }
             KindProj::Future {
                 future,
                 panic_handler,
-            } => match ready!(future.poll(cx)) {
-                Ok(Ok(res)) => Poll::Ready(Ok(res)),
-                Ok(Err(svc_err)) => Poll::Ready(Err(svc_err.into())),
-                Err(panic_err) => {
-                    let mut panic_handler = panic_handler
-                        .take()
-                        .expect("future polled after completion");
-                    let error = panic_handler(&panic_err).into();
-                    drop_payload(panic_err);
-                    Poll::Ready(Err(error))
+            } => {
+                let fut = future.as_mut().expect("future polled after completion");
+                match ready!(fut.as_mut().poll(cx)) {
+                    Ok(Ok(res)) => Poll::Ready(Ok(res)),
+                    Ok(Err(svc_err)) => Poll::Ready(Err(svc_err.into())),
+                    Err(panic_err) => {
+                        let mut panic_handler = panic_handler
+                            .take()
+                            .expect("future polled after completion");
+                        let payload = PayloadGuard(Some(panic_err));
+                        let error = panic_handler(payload.0.as_ref().unwrap()).into();
+                        drop(payload);
+                        Poll::Ready(Err(error))
+                    }
                 }
-            },
+            }
         }
     }
 }

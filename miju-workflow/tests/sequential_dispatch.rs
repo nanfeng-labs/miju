@@ -230,7 +230,7 @@ async fn empty_workflow_rejects_tasks_after_successful_readiness() {
 }
 
 #[tokio::test]
-async fn missing_and_malformed_metadata_keep_dispatching_to_zero() {
+async fn missing_metadata_dispatches_to_zero_and_malformed_metadata_is_rejected() {
     let mut metadata = MetadataStore::new();
     metadata
         .insert("miju_workflow.context.step_index", "invalid")
@@ -239,16 +239,28 @@ async fn missing_and_malformed_metadata_keep_dispatching_to_zero() {
         HashMap::from([(0, report_context())]),
         InMemoryWorkflow::<u32>::create(),
     );
-    for task in [
-        Task::new(b"7".to_vec()),
-        TaskBuilder::new(b"7".to_vec())
-            .with_metadata(metadata)
-            .build(),
-    ] {
-        let GoTo::Break(response) = workflow.ready().await.unwrap().call(task).await.unwrap()
-        else {
-            panic!("step zero must run")
-        };
-        assert_eq!(response.result, json!({"index": 0, "has_next": false}));
-    }
+    let GoTo::Break(response) = workflow
+        .ready()
+        .await
+        .unwrap()
+        .call(Task::new(b"7".to_vec()))
+        .await
+        .unwrap()
+    else {
+        panic!("step zero must run when metadata is absent")
+    };
+    assert_eq!(response.result, json!({"index": 0, "has_next": false}));
+
+    let err = workflow
+        .ready()
+        .await
+        .unwrap()
+        .call(
+            TaskBuilder::new(b"7".to_vec())
+                .with_metadata(metadata)
+                .build(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is::<miju_core::error::AbortError>());
 }

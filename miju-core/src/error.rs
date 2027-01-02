@@ -51,6 +51,37 @@ impl RetryAfterError {
     }
 }
 
+/// Finds a typed error anywhere in `error`'s [`StdError::source`] chain (bounded to 32 steps).
+pub(crate) fn find_in_source_chain<'a, T: StdError + 'static>(
+    error: &'a (dyn StdError + 'static),
+) -> Option<&'a T> {
+    let mut current = Some(error);
+    let mut remaining = 32usize;
+    while let Some(err) = current {
+        if let Some(found) = err.downcast_ref::<T>() {
+            return Some(found);
+        }
+        if remaining == 0 {
+            break;
+        }
+        remaining -= 1;
+        current = err.source();
+    }
+    None
+}
+
+/// Finds a [`RetryAfterError`] directly or inside an error's [`StdError::source`] chain.
+#[must_use]
+pub fn find_retry_after<'a>(error: &'a (dyn StdError + 'static)) -> Option<&'a RetryAfterError> {
+    find_in_source_chain::<RetryAfterError>(error)
+}
+
+/// Finds an [`AbortError`] directly or inside an error's [`StdError::source`] chain.
+#[must_use]
+pub fn find_abort_error<'a>(error: &'a (dyn StdError + 'static)) -> Option<&'a AbortError> {
+    find_in_source_chain::<AbortError>(error)
+}
+
 /// Execution should be deferred, will be retried instantly
 #[derive(Error, Debug)]
 #[error("DeferredError: {source}")]

@@ -52,24 +52,24 @@
 //! string IDs receive deterministic UUIDs; existing UUID IDs are retained.
 //! The attempt count is read at call time and reported without narrowing.
 //!
-//! On the first poll, the layer sets the `queue` tag to the Rust argument type,
-//! adds a `task` context containing `task_id` and `current_attempt`, and installs
-//! an event processor that assigns that UUID to events. It starts a fresh
-//! transaction named after the argument type with operation `miju.task`.
-//! It does not restore distributed trace metadata or inherit the previous span
-//! as a parent. Transaction timing starts at the first poll, after the inner
-//! service's synchronous call.
+//! On the first poll, the layer configures the active hub's scope: it sets the
+//! `queue` tag to the Rust argument type, adds a `task` context containing
+//! `task_id` and `current_attempt`, and starts a fresh transaction named after
+//! the argument type with operation `miju.task`. Subsequent polls and
+//! completion run bound to that same hub even if the future migrates across
+//! runtime threads. It does not restore distributed trace metadata or inherit
+//! the previous span as a parent. Transaction timing starts at the first poll,
+//! after the inner service's synchronous call.
 //!
-//! On completion, an unset status becomes `Ok` or `InternalError`. A returned
-//! error is captured only while setting that previously unset status. An
-//! explicitly set status is preserved and skips this automatic capture. The
-//! transaction finishes and the previous scope span is restored, both on the hub used
-//! for the first poll. Readiness errors do not start transactions.
+//! When capturing a terminal task error, the event's `event_id` is set to the
+//! task's deterministic UUID without installing a permanent scope event
+//! processor, so other events emitted during the task retain distinct IDs.
+//! Rejected duplicate deliveries ([`TaskLifecycleError::Duplicate`]) are passed
+//! through without error capture.
 //!
 //! # Scope isolation and cancellation
 //!
-//! The layer uses the current hub and does not create a scope per task. Tags,
-//! context and event processors remain on that scope after completion. Bind a
+//! The layer uses the active hub and does not create a hub per task. Bind a
 //! separate hub to each task Future, for example with an outer `NewSentryLayer`
 //! from `sentry-tower`, or with [`SentryFutureExt::bind_hub`] and an
 //! application-created hub. Merely binding one shared hub to an entire worker
@@ -82,6 +82,7 @@
 //! inside this layer when their returned errors should complete the transaction.
 //! Retry placement similarly controls whether each attempt gets its own transaction.
 //!
+//! [`TaskLifecycleError::Duplicate`]: miju_core::worker::lifecycle::TaskLifecycleError::Duplicate
 //! [`SentryFutureExt::bind_hub`]: sentry_core::SentryFutureExt::bind_hub
 
 use miju_core::error::BoxDynError;
@@ -143,6 +144,7 @@ struct Request {
 #[pin_project::pin_project]
 pub struct SentryHttpFuture<F> {
     on_first_poll: Option<(Request, sentry_core::TransactionContext)>,
+    task_id: Option<uuid::Uuid>,
     #[pin]
     future: F,
     // Handler scopes and child spans must be dropped before the transaction.
@@ -201,13 +203,8 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         if let Some((task_details, trx_ctx)) = this.on_first_poll.take() {
-            let tid = task_details.id;
             sentry_core::Hub::with_active(|hub| {
                 hub.configure_scope(|scope| {
-                    scope.add_event_processor(move |mut event| {
-                        event.event_id = tid;
-                        Some(event)
-                    });
                     scope.set_tag("queue", task_details.queue.clone());
                     let mut details = std::collections::BTreeMap::new();
                     details.insert(String::from("task_id"), task_details.id.to_string().into());
@@ -222,23 +219,38 @@ where
                     let parent_span = scope.get_span();
                     scope.set_span(Some(transaction.clone()));
                     this.transaction.0 = Some((transaction, parent_span, hub.clone()));
-                })
+                });
             });
         }
-        match this
-            .future
-            .poll(cx)
-            .map_err(|e| SentryTaskError::Inner(e.into()))
-        {
-            Poll::Ready(res) => {
-                this.transaction.finish(|| match &res {
-                    Ok(_) => protocol::SpanStatus::Ok,
-                    Err(err) => {
-                        sentry_core::capture_error(&err);
-                        protocol::SpanStatus::InternalError
+        let poll_res = if let Some((_, _, hub)) = &this.transaction.0 {
+            let mut inner = this.future;
+            let bound = std::future::poll_fn(|cx| inner.as_mut().poll(cx)).bind_hub(hub.clone());
+            let mut bound = pin!(bound);
+            bound.as_mut().poll(cx)
+        } else {
+            this.future.poll(cx)
+        };
+        match poll_res.map_err(|e| e.into()) {
+            Poll::Ready(Ok(val)) => {
+                this.transaction.finish(|| protocol::SpanStatus::Ok);
+                Poll::Ready(Ok(val))
+            }
+            Poll::Ready(Err(err)) => {
+                if miju_core::worker::lifecycle::TaskLifecycleError::is_duplicate(&err) {
+                    this.transaction.finish(|| protocol::SpanStatus::Aborted);
+                    return Poll::Ready(Err(err));
+                }
+                let wrapped = SentryTaskError::Inner(err);
+                let tid = *this.task_id;
+                this.transaction.finish(|| {
+                    let mut event = sentry_core::event_from_error(&wrapped);
+                    if let Some(id) = tid {
+                        event.event_id = id;
                     }
+                    sentry_core::capture_event(event);
+                    protocol::SpanStatus::InternalError
                 });
-                Poll::Ready(Ok(res?))
+                Poll::Ready(Err(wrapped.into()))
             }
             Poll::Pending => Poll::Pending,
         }
@@ -302,6 +314,7 @@ where
 
         SentryHttpFuture {
             on_first_poll: Some((task_details, trx_ctx)),
+            task_id: Some(task_id),
             transaction: TransactionGuard(None),
             future: self.service.call(task),
         }

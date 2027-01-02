@@ -43,4 +43,16 @@ pub enum TaskEvent<Res> {
         /// The identifier of the task being cancelled.
         task_id: TaskId,
     },
+
+    /// Signals that a task requested a delayed retry via
+    /// [`RetryAfterError`](crate::error::RetryAfterError).
+    ///
+    /// Emitted instead of [`Self::Complete`] only when enabled via
+    /// [`TaskPersistLayer::reschedule_retries`](super::TaskPersistLayer::reschedule_retries).
+    Reschedule {
+        /// The execution outcome (with [`Status::Pending`](crate::task::status::Status::Pending)).
+        result: TaskResult<Res>,
+        /// Requested delay before the task becomes eligible to run again.
+        delay: std::time::Duration,
+    },
 }

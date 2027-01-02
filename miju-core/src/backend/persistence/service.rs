@@ -37,12 +37,13 @@ pub struct TaskPersistLayer<C, Compact> {
     codec: C,
     persist_results: bool,
     lock_tasks: bool,
+    reschedule_retries: bool,
 }
 
 impl<Compact, C> TaskPersistLayer<C, Compact> {
     /// Creates a new task persistence layer.
     ///
-    /// Task results and task locking are disabled by default.
+    /// Task results, task locking, and delayed-retry events are disabled by default.
     #[must_use]
     pub(super) fn new(sender: Sender<TaskEvent<Compact>>, codec: C) -> Self {
         Self {
@@ -50,6 +51,7 @@ impl<Compact, C> TaskPersistLayer<C, Compact> {
             codec,
             persist_results: false,
             lock_tasks: false,
+            reschedule_retries: false,
         }
     }
 
@@ -63,6 +65,7 @@ impl<Compact, C> TaskPersistLayer<C, Compact> {
             codec: self.codec,
             persist_results,
             lock_tasks: self.lock_tasks,
+            reschedule_retries: self.reschedule_retries,
         }
     }
 
@@ -76,6 +79,23 @@ impl<Compact, C> TaskPersistLayer<C, Compact> {
             codec: self.codec,
             persist_results: self.persist_results,
             lock_tasks,
+            reschedule_retries: self.reschedule_retries,
+        }
+    }
+
+    /// Configures whether [`RetryAfterError`](crate::error::RetryAfterError)
+    /// outcomes emit [`TaskEvent::Reschedule`] with the requested delay instead
+    /// of [`TaskEvent::Complete`].
+    ///
+    /// Disabled by default so existing providers keep receiving `Complete`.
+    #[must_use]
+    pub fn reschedule_retries(self, reschedule_retries: bool) -> Self {
+        Self {
+            sender: self.sender,
+            codec: self.codec,
+            persist_results: self.persist_results,
+            lock_tasks: self.lock_tasks,
+            reschedule_retries,
         }
     }
 }
@@ -93,6 +113,7 @@ where
             codec: self.codec.clone(),
             should_ack: self.persist_results,
             should_lock: self.lock_tasks,
+            should_reschedule: self.reschedule_retries,
         }
     }
 }
@@ -105,6 +126,7 @@ pub struct TaskPersistService<S, Compact, C> {
     codec: C,
     should_ack: bool,
     should_lock: bool,
+    should_reschedule: bool,
 }
 
 impl<S, Args, C> Service<Task<Args>> for TaskPersistService<S, C::Compact, C>
@@ -143,6 +165,7 @@ where
         let codec = self.codec.clone();
         let should_ack = self.should_ack;
         let should_lock = self.should_lock;
+        let should_reschedule = self.should_reschedule;
         async move {
             if should_lock {
                 sender
@@ -157,20 +180,34 @@ where
                 .map_err(|e| e.into());
             if should_ack && !matches!(&res, Err(e) if TaskLifecycleError::is_duplicate(e)) {
                 let status = ctx.status();
+                let retry_delay = should_reschedule
+                    .then(|| {
+                        res.as_ref()
+                            .err()
+                            .and_then(|e| crate::error::find_retry_after(e.as_ref()))
+                            .map(crate::error::RetryAfterError::get_duration)
+                    })
+                    .flatten();
                 let result = res
                     .as_ref()
                     .map_err(|e| e.to_string())
                     .and_then(|res| codec.encode(res).map_err(|e| e.to_string()));
                 crate::contain::drop_contained(codec);
                 let attempt = ctx.attempt();
-                sender
-                    .send(TaskEvent::Complete(TaskResult {
-                        task_id,
-                        attempt,
-                        result,
-                        status,
-                    }))
-                    .await?;
+                let task_result = TaskResult {
+                    task_id,
+                    attempt,
+                    result,
+                    status,
+                };
+                let event = match retry_delay {
+                    Some(delay) => TaskEvent::Reschedule {
+                        result: task_result,
+                        delay,
+                    },
+                    None => TaskEvent::Complete(task_result),
+                };
+                sender.send(event).await?;
             } else {
                 crate::contain::drop_contained(codec);
             }

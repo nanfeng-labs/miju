@@ -298,15 +298,18 @@ where
             && !std::mem::replace(&mut self.pollers[poller].told_empty, true)
     }
 
-    /// Drains any pending events from the receiver.
+    /// Drains any pending events from the receiver, registering `cx` for wakeups
+    /// when the channel becomes empty.
     ///
     /// Returns `None` if there's nothing to process.
-    fn try_drain_events(&mut self, _: &mut Context<'_>) -> Option<Vec<TaskEvent<P::Response>>> {
+    fn try_drain_events(&mut self, cx: &mut Context<'_>) -> Option<Vec<TaskEvent<P::Response>>> {
+        use futures_util::Stream;
+
         let receiver = self.receiver.as_mut()?;
         let mut events = Vec::new();
         let mut _polls = 0u32;
 
-        while let Ok(event) = receiver.try_recv() {
+        while let Poll::Ready(Some(event)) = Pin::new(&mut *receiver).poll_next(cx) {
             _polls += 1;
             events.push(event);
         }
@@ -391,11 +394,9 @@ where
         heartbeat_interval: Duration,
     ) -> Poll<Result<(), P::Error>> {
         trace!("poll_ready: {:?}", self.state);
-        if self.receiver.is_some() {
-            worker
-                .backend_maintenance
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
+        worker
+            .backend_maintenance
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         loop {
             // A fetch may hold the same provider resource needed by maintenance.
             if let Some(State::Fetch(future)) = &mut self.suspended_state {
@@ -664,7 +665,9 @@ where
         trace!("poll_close: Start: {:?}", self.state);
         if matches!(self.suspended_state, Some(State::Fetch(_))) {
             // Preserve close's existing fetch-cancellation boundary before waiting on maintenance.
+            // Wake shared callers so a surviving worker issues a fresh fetch.
             self.suspended_state = None;
+            cx.waker().wake_by_ref();
         }
         self.fetched_empty = None;
         if let Err(error) = ready!(self.poll_dead_events(cx)) {
@@ -734,6 +737,12 @@ where
                     }
                     debug!("poll_close: no remaining work -> Ready(Ok)");
                     return Poll::Ready(Ok(()));
+                }
+
+                State::Fetch(_) => {
+                    trace!("poll_close: dropping in-flight fetch -> forcing Ready");
+                    self.state = State::Ready;
+                    cx.waker().wake_by_ref();
                 }
 
                 _ => {

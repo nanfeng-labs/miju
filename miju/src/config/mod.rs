@@ -1,3 +1,12 @@
+#![cfg_attr(
+    not(any(
+        feature = "timeout",
+        feature = "limit",
+        feature = "catch-panic",
+        feature = "tracing"
+    )),
+    allow(clippy::empty_enums)
+)]
 //! Construct workers and middleware stacks from configuration.
 //!
 //! [`WorkerConfig`] combines a worker name, backend-specific configuration, and a
