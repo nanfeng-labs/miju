@@ -226,17 +226,30 @@ fn assign_ids<N, Id: GenerateId>(
     context: &mut GraphFlowContext,
     starts: &[NodeIndex],
 ) {
-    let mut reachable = HashSet::new();
-    let mut stack = starts.to_vec();
+    let mut completable = HashSet::new();
+    let mut stack = Vec::new();
+    for &node in starts {
+        if completable.insert(node) {
+            stack.push(node);
+        }
+    }
     while let Some(node) = stack.pop() {
-        if reachable.insert(node) {
-            stack.extend(graph.neighbors(node));
+        for next in graph.neighbors(node) {
+            if !completable.contains(&next)
+                && (!is_join(graph, next)
+                    || graph
+                        .neighbors_directed(next, Direction::Incoming)
+                        .all(|dep| completable.contains(&dep)))
+            {
+                completable.insert(next);
+                stack.push(next);
+            }
         }
     }
     let mut assigned = HashMap::new();
     for join in graph.node_indices().filter(|&node| is_join(graph, node)) {
         let dependencies = graph.neighbors_directed(join, Direction::Incoming);
-        if dependencies.clone().all(|node| reachable.contains(&node)) {
+        if dependencies.clone().all(|node| completable.contains(&node)) {
             for node in dependencies.chain([join]) {
                 assigned.entry(node).or_insert_with(Id::generate);
             }
@@ -761,7 +774,12 @@ where
         .map(|&node| (node, successor_id::<_, B::Id>(graph, context, node)))
         .collect::<HashMap<NodeIndex, TaskId>>();
     let mut node_task_ids = context.node_task_ids.clone();
-    node_task_ids.extend(next_nodes.clone());
+    node_task_ids.extend(
+        next_nodes
+            .iter()
+            .filter(|(node, _)| !is_join(graph, **node) || context.node_task_ids.contains_key(node))
+            .map(|(&node, id)| (node, id.clone())),
+    );
     // Every branch records this node's task: a join may be reached both directly
     // and through a branch that starts here.
     if let Some(current_task_id) = current_task_id {

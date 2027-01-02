@@ -14,7 +14,7 @@ use std::{
     panic::{RefUnwindSafe, UnwindSafe},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
@@ -361,6 +361,12 @@ impl WakeRelay {
 
     /// Takes the others out of the line, until they wait for the sink again. The worker keeps
     /// its place, for the next time that a producer waits for it for long.
+    pub(super) fn is_sink_closing(&self, handle: &Handle) -> bool {
+        lock(&self.waiting)
+            .sink
+            .contains_key(&(handle.id, Operation::SinkClose))
+    }
+
     pub(super) fn skip_others(&self, handle: &Handle) {
         let mut waiting = lock(&self.waiting);
         let place = waiting.line.remove(&handle.id);
@@ -419,6 +425,59 @@ impl ArcWake for NotingWaker {
         arc_self.was_woken.store(true, Ordering::Release);
         arc_self.backend_woken.store(true, Ordering::Release);
         ArcWake::wake_by_ref(&arc_self.relay);
+    }
+}
+
+const PROBE_DEFER: u8 = 0;
+const PROBE_WOKEN: u8 = 1;
+const PROBE_PASSTHROUGH: u8 = 2;
+
+struct ReadyProbeWaker {
+    inner: Waker,
+    state: AtomicU8,
+}
+
+impl ArcWake for ReadyProbeWaker {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        match arc_self.state.compare_exchange(
+            PROBE_DEFER,
+            PROBE_WOKEN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) | Err(PROBE_WOKEN) => {}
+            Err(_) => arc_self.inner.wake_by_ref(),
+        }
+    }
+}
+
+struct ReadyProbeGuard(Arc<ReadyProbeWaker>);
+
+impl ReadyProbeGuard {
+    fn new(inner: Waker) -> Self {
+        Self(Arc::new(ReadyProbeWaker {
+            inner,
+            state: AtomicU8::new(PROBE_DEFER),
+        }))
+    }
+
+    fn finish(self, consume_for_repoll: bool) -> bool {
+        let prev = self.0.state.swap(PROBE_PASSTHROUGH, Ordering::AcqRel);
+        if prev == PROBE_WOKEN {
+            if consume_for_repoll {
+                return true;
+            }
+            self.0.inner.wake_by_ref();
+        }
+        false
+    }
+}
+
+impl Drop for ReadyProbeGuard {
+    fn drop(&mut self) {
+        if self.0.state.swap(PROBE_PASSTHROUGH, Ordering::AcqRel) == PROBE_WOKEN {
+            self.0.inner.wake_by_ref();
+        }
     }
 }
 
@@ -678,6 +737,8 @@ pub(super) struct Report {
     pub(super) kept: Vec<NonZeroU64>,
     /// Tasks whose fate is uncertain (neither safely retried nor assumed stored).
     pub(super) doubt: Vec<NonZeroU64>,
+    /// Number of tasks still held in lower `Shared` buffers (including untracked ones).
+    pub(super) kept_count: usize,
     /// Other tasks not named above may also be uncertain.
     pub(super) doubt_others: bool,
     /// This report passed through a layer that identifies tasks via thread-local probe (`Pipe`).
@@ -829,11 +890,13 @@ impl PassOn {
         match &mut self.0 {
             Earlier::Report(report) => {
                 report.kept.extend(waiting_ids);
+                report.kept_count = report.kept_count.saturating_add(waiting.len());
                 report.doubt_others |= has_untracked;
             }
             Earlier::Unknown if !waiting.is_empty() || is_poll_error => {
                 self.0 = Earlier::Report(Report {
                     kept: waiting_ids,
+                    kept_count: waiting.len(),
                     doubt_others: true,
                     ..Report::default()
                 });
@@ -841,6 +904,7 @@ impl PassOn {
             Earlier::Unaffected(_) if is_poll_error => {
                 self.0 = Earlier::Report(Report {
                     kept: waiting_ids,
+                    kept_count: waiting.len(),
                     doubt_others: true,
                     ..Report::default()
                 });
@@ -894,6 +958,8 @@ struct State {
     /// The last flush succeeded, and nobody here has sent anything since. Not so at
     /// first: the sink may have been used before.
     is_empty: bool,
+    /// Whether this layer has handled a send or non-room flush yet.
+    used: bool,
     /// The last flush failed, so the sink may be full of tasks that only another one writes.
     has_failed: bool,
     /// Exists while the sink has no room.
@@ -1281,6 +1347,10 @@ impl State {
 
     /// Returns what it means for the tasks of the owner if it `failed`.
     fn flushed(&mut self, failed: bool) -> Earlier {
+        let held_before = !self.used;
+        if !failed || !is_for_room() {
+            self.used = true;
+        }
         self.is_empty = !failed;
         self.has_failed = failed;
         self.is_slow = false;
@@ -1288,8 +1358,19 @@ impl State {
             // Somebody else may have completed the flush for room.
             full.wait();
         }
+        let lower = if failed {
+            take_earlier()
+        } else {
+            Earlier::Unknown
+        };
+        let lower_kept = match &lower {
+            Earlier::Report(report) => report.kept_count,
+            _ => 0,
+        };
         self.owner = match self.owner {
             Owner::Handle(_) | Owner::Dropped if failed => Owner::Leftover,
+            Owner::Free if failed && held_before && !is_for_room() => Owner::Leftover,
+            Owner::Leftover if failed && lower_kept > 0 => Owner::Leftover,
             _ => Owner::Free,
         };
         self.awaited = false;
@@ -1303,7 +1384,6 @@ impl State {
             note_earlier(Earlier::Unknown);
             return Earlier::Unknown;
         }
-        let lower = take_earlier();
         let from_tls = sent.values().any(|info| info.from_tls);
         match lower {
             Earlier::Unknown | Earlier::Unaffected(_) => {
@@ -1331,6 +1411,7 @@ impl State {
                         }
                     }
                     return Earlier::Report(Report {
+                        kept_count: lower_kept,
                         doubt_others: true,
                         ..Report::default()
                     });
@@ -1351,6 +1432,7 @@ impl State {
                     }
                     return Earlier::Report(Report {
                         doubt: sent.keys().copied().collect(),
+                        kept_count: lower_kept,
                         doubt_others: true,
                         from_tls,
                         ..Report::default()
@@ -1426,6 +1508,7 @@ impl State {
                     lost,
                     kept: Vec::new(),
                     doubt: doubt_set.into_iter().collect(),
+                    kept_count: lower_kept,
                     doubt_others: report.doubt_others || has_untracked,
                     from_tls,
                 })
@@ -1509,9 +1592,7 @@ impl Turns {
             }
             let finished = lock(&self.relay.waiting).sink.remove(&key);
             drop(finished);
-        } else if operation != Operation::SinkClose {
-            // Closing is left out because a slow close beside an idle pipe in the same
-            // task would wake that task again and again.
+        } else {
             handle.waits = true;
         }
         result
@@ -1561,6 +1642,7 @@ impl Turns {
         mut flush: impl FnMut(&mut Context<'_>) -> Poll<Result<(), E>>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<bool, E>> {
+        let mut prev_kept: Option<usize> = None;
         loop {
             let mut state = lock(&self.state);
             if purpose != Purpose::Close {
@@ -1662,6 +1744,7 @@ impl Turns {
                 Owner::Dropped | Owner::Leftover | Owner::Room | Owner::Free => {
                     let mut state = lock(&self.state);
                     let lost = state.flushed(result.is_err());
+                    let still_leftover = state.owner == Owner::Leftover;
                     let epoch = state.flush_epoch;
                     if owner == Owner::Room {
                         state.be_patient();
@@ -1676,6 +1759,18 @@ impl Turns {
                         }
                         self.relay.leave_line(handle);
                         return Poll::Ready(result.map(|()| false));
+                    }
+                    if owner == Owner::Leftover && still_leftover {
+                        let cur_kept = match &lost {
+                            Earlier::Report(report) => report.kept_count,
+                            _ => 0,
+                        };
+                        if prev_kept.is_some_and(|prev| cur_kept >= prev) {
+                            note_earlier(lost);
+                            self.relay.leave_line(handle);
+                            return Poll::Ready(result.map(|()| false));
+                        }
+                        prev_kept = Some(cur_kept);
                     }
                 }
             }
@@ -1745,11 +1840,26 @@ impl Turns {
     where
         S: Sink<T, Error: Error + Send + Sync + 'static> + Unpin + ?Sized,
     {
+        let mut self_wakes = 0u8;
         loop {
             note_earlier(Earlier::Unknown);
-            let answer = sink.poll_ready_unpin(cx);
+            let (answer, repoll) = if self.relay.others_in_line(handle) {
+                let guard = ReadyProbeGuard::new(cx.waker().clone());
+                let probe_waker = waker_ref(&guard.0);
+                let mut probe_cx = Context::from_waker(&probe_waker);
+                let answer = sink.poll_ready_unpin(&mut probe_cx);
+                let can_repoll = answer.is_pending() && self_wakes < 4;
+                let repoll = guard.finish(can_repoll);
+                (answer, repoll)
+            } else {
+                (sink.poll_ready_unpin(cx), false)
+            };
             handle.asked_for_room();
             lock(&self.state).has_room = matches!(answer, Poll::Ready(Ok(())));
+            if repoll {
+                self_wakes += 1;
+                continue;
+            }
             if answer.is_ready() {
                 if matches!(answer, Poll::Ready(Err(_))) {
                     let earlier = clone_earlier();
@@ -1816,6 +1926,7 @@ impl Turns {
             state.owner = Owner::Handle(handle.id);
             state.has_room = false;
             state.is_empty = false;
+            state.used = true;
         }
         handle.due = true;
         handle.written = false;
@@ -1884,6 +1995,7 @@ impl Turns {
         let mut state = lock(&self.state);
         let owner = state.is_owner(handle);
         let own_failure = handle.failed == Some(state.flush_epoch);
+        let held_before = !state.used && !is_for_room();
         let lost = state.flushed(result.is_err());
         let epoch = state.flush_epoch;
         drop(state);
@@ -1891,7 +2003,7 @@ impl Turns {
         self.relay.leave_line(handle);
         handle.gives_way = owner && self.relay.others_in_line(handle);
         // Without tasks of its own, the handle can only have retried a flush.
-        let concerned = owner || own_failure;
+        let concerned = owner || own_failure || held_before;
         handle.due = false;
         handle.failed = (concerned && result.is_err()).then_some(epoch);
         if handle.failed.is_some() {

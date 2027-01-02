@@ -34,9 +34,10 @@ pub enum FileStorageError<A: Adapter> {
 
     /// A storage lock was poisoned by a panic.
     ///
-    /// `wait_for` reports this once and ends the query; it does not repair the
-    /// lock or reopen the file. Other operations still report lock failures,
-    /// including poisoning, as [`Self::WouldBlockLock`].
+    /// [`Backend::poll_ready`](miju_core::backend::Backend::poll_ready) and
+    /// `wait_for` report this without repairing the lock or reopening the file
+    /// (`wait_for` yields it once and ends the query). Most other operations
+    /// report lock failures, including poisoning, as [`Self::WouldBlockLock`].
     #[error("Lock poisoned")]
     PoisonedLock,
 }

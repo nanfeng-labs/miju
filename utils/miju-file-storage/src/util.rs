@@ -143,94 +143,68 @@ pub(crate) fn to_value(prefix: Option<&str>, map: &BTreeMap<String, String>) -> 
         }
     }
 
-    fn insert_path(root: &mut Value, parts: &[&str], value: Value) {
+    enum Node<'a> {
+        Leaf(Value),
+        Branch(BTreeMap<&'a str, Self>),
+    }
+
+    fn insert_node<'a>(node: &mut Node<'a>, parts: &[&'a str], value: Value) {
         if parts.is_empty() {
-            *root = value;
+            *node = Node::Leaf(value);
             return;
         }
+        if !matches!(node, Node::Branch(_)) {
+            *node = Node::Branch(BTreeMap::new());
+        }
+        if let Node::Branch(children) = node {
+            let child = children
+                .entry(parts[0])
+                .or_insert_with(|| Node::Branch(BTreeMap::new()));
+            insert_node(child, &parts[1..], value);
+        }
+    }
 
-        let current = parts[0];
-        let is_index = current.parse::<usize>().is_ok();
-
-        if parts.len() == 1 {
-            match (is_index, root) {
-                (true, Value::Array(arr)) => {
-                    let idx = current.parse::<usize>().unwrap();
-
-                    if arr.len() <= idx {
-                        arr.resize(idx + 1, Value::Null);
+    fn node_to_value(node: Node<'_>) -> Value {
+        match node {
+            Node::Leaf(value) => value,
+            Node::Branch(children) => {
+                if children.is_empty() {
+                    return Value::Object(serde_json::Map::new());
+                }
+                let limit = children.len().saturating_add(64);
+                let mut indices = Vec::with_capacity(children.len());
+                let mut max_idx = 0usize;
+                let mut all_indices = true;
+                for &key in children.keys() {
+                    match key.parse::<usize>().ok().filter(|i| i.to_string() == key) {
+                        Some(idx) if idx < limit => {
+                            max_idx = max_idx.max(idx);
+                            indices.push(idx);
+                        }
+                        _ => {
+                            all_indices = false;
+                            break;
+                        }
                     }
-
-                    arr[idx] = value;
                 }
-
-                (false, Value::Object(map)) => {
-                    map.insert(current.to_owned(), value);
-                }
-
-                (true, slot) => {
-                    let idx = current.parse::<usize>().unwrap();
-
-                    let mut arr = Vec::new();
-                    arr.resize(idx + 1, Value::Null);
-                    arr[idx] = value;
-
-                    *slot = Value::Array(arr);
-                }
-
-                (false, slot) => {
+                if all_indices {
+                    let mut arr = vec![Value::Null; max_idx + 1];
+                    for (idx, (_, child)) in indices.into_iter().zip(children) {
+                        arr[idx] = node_to_value(child);
+                    }
+                    Value::Array(arr)
+                } else {
                     let mut map = serde_json::Map::new();
-                    map.insert(current.to_owned(), value);
-                    *slot = Value::Object(map);
-                }
-            }
-
-            return;
-        }
-
-        match (is_index, root) {
-            (true, Value::Array(arr)) => {
-                let idx = current.parse::<usize>().unwrap();
-
-                if arr.len() <= idx {
-                    arr.resize(idx + 1, Value::Null);
-                }
-
-                insert_path(&mut arr[idx], &parts[1..], value);
-            }
-
-            (false, Value::Object(map)) => {
-                let next = map.entry(current.to_owned()).or_insert(Value::Null);
-
-                insert_path(next, &parts[1..], value);
-            }
-
-            (true, slot) => {
-                let idx = current.parse::<usize>().unwrap();
-
-                let mut arr = Vec::new();
-                arr.resize(idx + 1, Value::Null);
-
-                *slot = Value::Array(arr);
-
-                if let Value::Array(arr) = slot {
-                    insert_path(&mut arr[idx], &parts[1..], value);
-                }
-            }
-
-            (false, slot) => {
-                *slot = Value::Object(serde_json::Map::new());
-
-                if let Value::Object(map) = slot {
-                    let next = map.entry(current.to_owned()).or_insert(Value::Null);
-
-                    insert_path(next, &parts[1..], value);
+                    for (key, child) in children {
+                        map.insert(key.to_owned(), node_to_value(child));
+                    }
+                    Value::Object(map)
                 }
             }
         }
     }
 
-    let mut root = Value::Object(serde_json::Map::new());
+    let mut root = Node::Branch(BTreeMap::new());
 
     for (key, value) in map {
         let stripped = match prefix {
@@ -248,14 +222,14 @@ pub(crate) fn to_value(prefix: Option<&str>, map: &BTreeMap<String, String>) -> 
         };
 
         if stripped.is_empty() {
-            root = parse_scalar(value);
+            root = Node::Leaf(parse_scalar(value));
             continue;
         }
 
         let parts: Vec<&str> = stripped.split('.').collect();
 
-        insert_path(&mut root, &parts, parse_scalar(value));
+        insert_node(&mut root, &parts, parse_scalar(value));
     }
 
-    root
+    node_to_value(root)
 }

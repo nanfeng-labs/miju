@@ -4855,3 +4855,596 @@ async fn collected_stale_failure<H: Handle>(store: Store, mut a: H) {
     soon(b.flush()).await.unwrap();
     assert_eq!(store.stored(), [2, 3]);
 }
+
+#[tokio::test]
+async fn three_shared_producers_all_advance_on_two_step_readiness() {
+    async fn run<H: Handle>(store: Store, mut p1: H) {
+        let mut p2 = p1.clone();
+        let mut p3 = p1.clone();
+
+        // Put all three handles in waiting.line in order: p1 (1), p2 (2), p3 (3).
+        store.set(|state| state.full = true);
+        assert!(p1.poll_ready_unpin(&mut noop()).is_pending());
+        assert!(p2.poll_ready_unpin(&mut noop()).is_pending());
+        assert!(p3.poll_ready_unpin(&mut noop()).is_pending());
+
+        // Switch to 2-step readiness where flushing resets preparation and takes 1ms.
+        store.set(|state| {
+            state.full = false;
+            state.two_steps = true;
+            state.undoes_steps = true;
+            state.delay = Some(Duration::from_millis(1));
+        });
+
+        let done = Arc::new(AtomicBool::new(false));
+        let start = |mut p: H, base: u32, done: Arc<AtomicBool>| {
+            tokio::spawn(async move {
+                let mut i = 0u32;
+                while !done.load(Ordering::Acquire) {
+                    p.send(Task::new(base + i)).await.unwrap();
+                    i = i.wrapping_add(1);
+                }
+            })
+        };
+
+        let t2 = start(p2, 2000, Arc::clone(&done));
+        let t3 = start(p3, 3000, Arc::clone(&done));
+
+        let res = tokio::time::timeout(Duration::from_secs(2), async {
+            for i in 0..5u32 {
+                p1.send(Task::new(1000 + i)).await.unwrap();
+            }
+        })
+        .await;
+
+        done.store(true, Ordering::Release);
+        let _ = t2.await;
+        let _ = t3.await;
+
+        res.expect("producer 1 starved behind other producers on 2-step readiness");
+    }
+
+    let store = Store::default();
+    run(store.clone(), backend!(store).shared()).await;
+    let store = Store::default();
+    run(store.clone(), memory_sink(store)).await;
+    let store = Store::default();
+    run(store.clone(), shared_pipe!(no_source(), store)).await;
+}
+
+#[tokio::test]
+async fn nested_shared_double_flush_failure_does_not_mix_batches() {
+    // Variant A: second failure clears after one poll_ready error; o2 must not mix with [1, 2].
+    let store = Store::default();
+    let lower = backend!(store.clone()).shared();
+    let mut holder = lower.clone();
+    let outer = lower.clone().shared();
+    let mut o1 = outer.clone();
+    let mut o2 = outer.clone();
+
+    store.set(|state| state.shut = true);
+    let mut hold = holder.send(Task::new(10));
+    assert!(poll_once(&mut hold).is_pending());
+
+    o1.feed(Task::new(1)).await.unwrap();
+    o1.feed(Task::new(2)).await.unwrap();
+    store.set(|state| state.shut = false);
+    soon(hold).await.unwrap();
+
+    store.set(|state| state.not_ready = true);
+    assert!(soon(o1.flush()).await.is_err());
+
+    store.set(|state| {
+        state.not_ready = true;
+        state.bad = Some(1);
+    });
+    soon(o2.send(Task::new(3)))
+        .await
+        .expect("o2 must not fail with or mix into o1's leftover batch");
+    assert_eq!(store.stored(), [10, 3]);
+    assert_eq!(store.0.lock().unwrap().lost, vec![vec![1, 2]]);
+
+    // Variant B: repeated failure without bad task must still flush [1, 2] and [3] separately.
+    let store = Store::default();
+    let lower = backend!(store.clone()).shared();
+    let mut holder = lower.clone();
+    let outer = lower.clone().shared();
+    let mut o1 = outer.clone();
+    let mut o2 = outer.clone();
+
+    store.set(|state| state.shut = true);
+    let mut hold = holder.send(Task::new(10));
+    assert!(poll_once(&mut hold).is_pending());
+
+    o1.feed(Task::new(1)).await.unwrap();
+    o1.feed(Task::new(2)).await.unwrap();
+    store.set(|state| state.shut = false);
+    soon(hold).await.unwrap();
+
+    store.set(|state| state.not_ready = true);
+    assert!(soon(o1.flush()).await.is_err());
+
+    store.set(|state| state.not_ready = true);
+    soon(o2.send(Task::new(3))).await.unwrap();
+    assert_eq!(store.stored(), [10, 1, 2, 3]);
+    assert_eq!(store.0.lock().unwrap().writes, 3);
+}
+
+#[tokio::test]
+async fn shared_and_memory_sink_report_failure_of_tasks_held_before() {
+    for closes in [false, true] {
+        let store = Store::default();
+        store.set(|state| state.bad = Some(13));
+        let mut destination = backend!(store.clone());
+        destination.feed(Task::new(13)).await.unwrap();
+        let mut shared = destination.shared();
+        let res = if closes {
+            soon(shared.close()).await
+        } else {
+            soon(shared.flush()).await
+        };
+        assert!(res.is_err(), "shared closes={closes} swallowed error");
+    }
+
+    let store = Store::default();
+    store.set(|state| state.bad = Some(13));
+    let mut raw = store.clone();
+    raw.feed(Task::new(13)).await.unwrap();
+    let mut mem = memory_sink(store);
+    assert!(
+        soon(mem.flush()).await.is_err(),
+        "memory sink swallowed error"
+    );
+}
+
+#[tokio::test]
+async fn closing_a_pipe_sink_beside_a_worker_is_woken_when_destination_opens() {
+    // Same-task variant.
+    let store = Store::default();
+    let mut pipe = no_source().pipe_to(backend!(store.clone()));
+    store.set(|state| state.shut = true);
+    let mut closed = false;
+    let store_open = store.clone();
+    let open = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        store_open.set(|state| state.shut = false);
+    });
+    let res = tokio::time::timeout(
+        Duration::from_millis(500),
+        poll_fn(|cx| {
+            if !closed && SinkExt::<Task<u32>>::poll_close_unpin(&mut pipe, cx).is_ready() {
+                closed = true;
+            }
+            if !closed {
+                assert!(poll_worker(&mut pipe, cx).is_none());
+                return Poll::Pending;
+            }
+            Poll::Ready(())
+        }),
+    )
+    .await;
+    open.await.unwrap();
+    res.expect("same-task pipe sink close missed wakeup when destination opened");
+
+    // Two-task variant.
+    let store = Store::default();
+    let pipe = Arc::new(AsyncMutex::new(
+        no_source().pipe_to(backend!(store.clone())),
+    ));
+    store.set(|state| state.shut = true);
+    {
+        let mut guard = pipe.lock().await;
+        assert!(SinkExt::<Task<u32>>::poll_close_unpin(&mut *guard, &mut noop()).is_pending());
+    }
+    let pipe_close = Arc::clone(&pipe);
+    let closer = tokio::spawn(async move {
+        poll_fn(|cx| {
+            let mut lock = pipe_close.lock();
+            let mut guard = match lock.poll_unpin(cx) {
+                Poll::Ready(g) => g,
+                Poll::Pending => return Poll::Pending,
+            };
+            SinkExt::<Task<u32>>::poll_close_unpin(&mut *guard, cx)
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    {
+        let mut guard = pipe.lock().await;
+        assert!(poll_worker(&mut *guard, &mut noop()).is_none());
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    store.set(|state| state.shut = false);
+    tokio::time::timeout(Duration::from_millis(500), closer)
+        .await
+        .expect("two-task pipe sink close missed wakeup when destination opened")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pipe_source_error_releases_reserved_memory_sink_readiness() {
+    for emit_first in [false, true] {
+        let store = Store::default();
+        let mut sink = memory_sink(store.clone());
+        let storage = MemoryStorage::new_with(sink.clone(), stream::pending().boxed());
+        let items: Vec<Result<u32, std::io::Error>> = if emit_first {
+            vec![Ok(1u32), Err(std::io::Error::other("source failed"))]
+        } else {
+            vec![Err(std::io::Error::other("source failed"))]
+        };
+        let mut pipe = stream::iter(items).pipe_to(storage);
+
+        let worker = WorkerContext::new("worker");
+        let err = poll_fn(|cx| {
+            if let Poll::Ready(Err(e)) = pipe.poll_ready(cx, &worker) {
+                return Poll::Ready(e);
+            }
+            match pipe.poll_next(cx, &worker) {
+                Poll::Ready(Some(Err(e))) => Poll::Ready(e),
+                Poll::Ready(other) => panic!("expected source error, got {other:?}"),
+                Poll::Pending => Poll::Pending,
+            }
+        });
+        let _ = tokio::time::timeout(Duration::from_millis(500), err)
+            .await
+            .expect("pipe did not yield source error");
+
+        // Keep `pipe` alive; sibling `MemorySink` clone must still be able to send.
+        tokio::time::timeout(Duration::from_millis(500), sink.send(Task::new(7)))
+            .await
+            .unwrap_or_else(|_| panic!("sibling MemorySink deadlocked (emit_first={emit_first})"))
+            .unwrap();
+        drop(pipe);
+        if emit_first {
+            assert_eq!(store.stored(), [1, 7]);
+        } else {
+            assert_eq!(store.stored(), [7]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn closing_one_shared_pipe_worker_is_not_starved_by_another_worker_sending() {
+    for (delay_ms, timeout_ms) in [(10, 300), (115, 900)] {
+        let store = Store::default();
+        store.set(|state| state.delay = Some(Duration::from_millis(delay_ms)));
+        let mut w1 = stream::repeat_with(|| Ok::<_, std::io::Error>(1u32))
+            .pipe_to(queue!(store.clone()))
+            .max_waiting(1024)
+            .shared();
+        let mut w2 = w1.clone();
+
+        // Prime w2 so piped.is_due() == true and an async flush is in-flight.
+        assert!(poll_worker(&mut w2, &mut noop()).is_none());
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_w2 = Arc::clone(&done);
+        let sender = tokio::spawn(async move {
+            let worker = WorkerContext::new("worker-2");
+            while !done_w2.load(Ordering::Acquire) {
+                let _ = poll_fn(|cx| {
+                    if let Poll::Ready(Err(e)) = w2.poll_ready(cx, &worker) {
+                        return Poll::Ready(Some(e));
+                    }
+                    match w2.poll_next(cx, &worker) {
+                        Poll::Ready(Some(Err(e))) => Poll::Ready(Some(e)),
+                        Poll::Ready(_) => Poll::Ready(None),
+                        Poll::Pending => Poll::Pending,
+                    }
+                })
+                .await;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let worker1 = WorkerContext::new("worker-1");
+        let closed = tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            poll_fn(|cx| Backend::poll_close(&mut w1, cx, &worker1)),
+        )
+        .await;
+
+        done.store(true, Ordering::Release);
+        let _ = sender.await;
+
+        closed
+            .unwrap_or_else(|_| panic!("closing worker 1 starved (delay_ms={delay_ms})"))
+            .unwrap();
+        let stored = store.stored().len();
+        assert!(
+            stored <= 128,
+            "closing worker 1 waited for too many extra tasks (delay_ms={delay_ms}): {stored}"
+        );
+    }
+
+    // Cancelled poll_close while room.has_room == true and flushes_wait == true must not
+    // permanently freeze source consumption once flushes_wait clears and PATIENCE elapses.
+    let store = Store::default();
+    let (tx, rx) = futures_channel::mpsc::unbounded::<Result<u32, std::io::Error>>();
+    let mut w1 = rx.pipe_to(queue!(store.clone())).shared();
+    let mut w2 = w1.clone();
+    let mut producer = w1.clone();
+
+    // Reserve room.has_room = true via producer poll_ready.
+    assert!(producer.poll_ready_unpin(&mut noop()).is_ready());
+    store.set(|state| state.flushes_wait = true);
+
+    // Poll close once (arms closing_grace and registers SinkClose), then drop/cancel it.
+    let worker1 = WorkerContext::new("worker-1");
+    assert!(Backend::poll_close(&mut w1, &mut noop(), &worker1).is_pending());
+    drop(w1);
+
+    // Clear flushes_wait without waking Pipe's relay, wait past PATIENCE (100ms), then push.
+    {
+        let mut state = store.0.lock().unwrap();
+        state.flushes_wait = false;
+        state.waker = None;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    tx.unbounded_send(Ok(42)).unwrap();
+
+    let worker2 = WorkerContext::new("worker-2");
+    let got = tokio::time::timeout(
+        Duration::from_millis(500),
+        poll_fn(|cx| {
+            let _ = w2.poll_ready(cx, &worker2);
+            match w2.poll_next(cx, &worker2) {
+                Poll::Ready(Some(Ok(task))) => Poll::Ready(task.args),
+                Poll::Ready(Some(Err(e))) => panic!("unexpected worker error: {e:?}"),
+                Poll::Ready(None) => panic!("unexpected EOF"),
+                Poll::Pending => Poll::Pending,
+            }
+        }),
+    )
+    .await
+    .expect("surviving worker stayed frozen after cancelled poll_close");
+    assert_eq!(got, 42);
+}
+
+#[tokio::test]
+async fn idle_pipe_worker_does_not_hammer_or_crash_on_producer_failed_full_destination() {
+    let store = Store::default();
+    let mut producer = no_source().pipe_to(queue!(store.clone())).shared();
+    let mut worker = producer.clone();
+    store.set(|state| {
+        state.keeps_failed = true;
+        state.down = true;
+        state.room = Some(1);
+    });
+
+    // Poll worker once first so source_waker.may_have_task becomes false.
+    assert!(poll_worker(&mut worker, &mut noop()).is_none());
+
+    producer.feed(Task::new(1)).await.unwrap();
+    producer.flush().await.unwrap_err();
+    // Vector A: idle worker polled BEFORE producer re-enters waiting.line must not crash.
+    assert!(poll_worker(&mut worker, &mut noop()).is_none());
+
+    // Put producer in waiting.line before starting the concurrent idle worker poll.
+    assert!(producer.poll_ready_unpin(&mut noop()).is_pending());
+    let before = store.0.lock().unwrap().writes;
+
+    // Vector B: run longer than LONGEST_WAIT_OF_WORKER (1s).
+    let worker_ctx = WorkerContext::new("worker");
+    let run = tokio::time::timeout(Duration::from_millis(1200), async {
+        let p = poll_fn(|cx| producer.poll_ready_unpin(cx));
+        let w = poll_fn(|cx| {
+            let _ = worker.poll_ready(cx, &worker_ctx);
+            match worker.poll_next(cx, &worker_ctx) {
+                Poll::Ready(Some(Err(e))) => Poll::Ready(Some(e)),
+                Poll::Ready(Some(Ok(_)) | None) | Poll::Pending => Poll::Pending,
+            }
+        });
+        tokio::select! {
+            r = p => panic!("producer unexpectedly resolved: {r:?}"),
+            e = w => e.expect("worker stopped unexpectedly"),
+        }
+    })
+    .await;
+
+    assert!(
+        run.is_err(),
+        "worker crashed or producer returned early: {run:?}"
+    );
+    let after = store.0.lock().unwrap().writes;
+    assert!(
+        after - before < 25,
+        "idle worker hammered failing flush: {} writes in 1200ms",
+        after - before
+    );
+
+    // Recovery: once destination comes back, producer completes cleanly and worker drains task 1.
+    store.set(|state| state.down = false);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            poll_fn(|cx| {
+                let _ = worker.poll_ready(cx, &worker_ctx);
+                if let Poll::Ready(Some(Ok(task))) = worker.poll_next(cx, &worker_ctx) {
+                    return Poll::Ready(task.args);
+                }
+                let _ = producer.poll_ready_unpin(cx);
+                Poll::Pending
+            }),
+        )
+        .await
+        .expect("worker did not recover task after destination opened")
+            == 1
+    );
+}
+
+#[tokio::test]
+async fn pipe_poll_close_does_not_steal_producer_unflushed_or_kept_error() {
+    // Variant A: producer has unflushed task 13 and reserved room.has_room = true.
+    let store = Store::default();
+    store.set(|state| state.bad = Some(13));
+    let mut pipe = no_source().pipe_to(backend!(store.clone()));
+    pipe.feed(Task::new(13)).await.unwrap();
+    assert!(pipe.poll_ready_unpin(&mut noop()).is_ready());
+    let worker = WorkerContext::new("worker");
+    soon(poll_fn(|cx| Backend::poll_close(&mut pipe, cx, &worker)))
+        .await
+        .expect("Backend::poll_close must not steal producer's unflushed batch error");
+    assert!(
+        soon(pipe.flush()).await.is_err(),
+        "producer must still observe its own write error on flush"
+    );
+
+    // Variant B: producer has a kept failed batch and reserved room.has_room = true.
+    let store = Store::default();
+    store.set(|state| {
+        state.bad = Some(13);
+        state.keeps_failed = true;
+    });
+    let mut pipe = no_source().pipe_to(backend!(store.clone()));
+    pipe.send(Task::new(13)).await.unwrap_err();
+    assert!(pipe.poll_ready_unpin(&mut noop()).is_ready());
+    soon(poll_fn(|cx| Backend::poll_close(&mut pipe, cx, &worker)))
+        .await
+        .expect("Backend::poll_close must not leak producer's kept-batch error");
+}
+
+#[tokio::test]
+async fn two_step_poll_room_self_wake_does_not_clobber_backend_wakeup() {
+    struct HookBackend {
+        store: Store,
+        backend_waker: Arc<Mutex<Option<Waker>>>,
+        trigger: Arc<AtomicBool>,
+        ready_task: Arc<Mutex<Option<u32>>>,
+    }
+
+    impl Backend for HookBackend {
+        type Task = Task<u32>;
+        type Error = MemoryStorageError;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _ctx: &WorkerContext,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_next(
+            &mut self,
+            cx: &mut Context<'_>,
+            _ctx: &WorkerContext,
+        ) -> Poll<Option<Result<Self::Task, Self::Error>>> {
+            if let Some(id) = self.ready_task.lock().unwrap().take() {
+                return Poll::Ready(Some(Ok(Task::new(id))));
+            }
+            *self.backend_waker.lock().unwrap() = Some(cx.waker().clone());
+            Poll::Pending
+        }
+
+        fn poll_close(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _ctx: &WorkerContext,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl miju_core::backend::BackendConfig for HookBackend {
+        type Id = miju_core::task::task_id::TaskId;
+        type Args = u32;
+        type Kind = ();
+        type Config = ();
+        type Layer = ();
+        fn config(&self) -> &Self::Config {
+            &()
+        }
+        fn middleware(&mut self, _worker: &mut WorkerContext) -> Self::Layer {}
+    }
+
+    impl miju_core::backend::WireFormatBackend for HookBackend {
+        type Codec = Identity;
+        type Compact = u32;
+        fn codec(&self) -> &Self::Codec {
+            &Identity
+        }
+    }
+
+    impl Sink<Task<u32>> for HookBackend {
+        type Error = MemoryStorageError;
+
+        fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            let this = self.get_mut();
+            let answer = Pin::new(&mut this.store).poll_ready(cx);
+            if answer.is_pending() && this.trigger.swap(false, Ordering::AcqRel) {
+                *this.ready_task.lock().unwrap() = Some(99);
+                if let Some(waker) = this.backend_waker.lock().unwrap().take() {
+                    waker.wake();
+                }
+            }
+            answer
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, task: Task<u32>) -> Result<(), Self::Error> {
+            Pin::new(&mut self.store).start_send(task)
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Pin::new(&mut self.store).poll_flush(cx)
+        }
+
+        fn poll_close(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Pin::new(&mut self.store).poll_close(cx)
+        }
+    }
+
+    let store = Store::default();
+    let trigger = Arc::new(AtomicBool::new(false));
+    let shared = HookBackend {
+        store: store.clone(),
+        backend_waker: Arc::new(Mutex::new(None)),
+        trigger: Arc::clone(&trigger),
+        ready_task: Arc::new(Mutex::new(None)),
+    }
+    .shared();
+    let mut p1 = shared.clone();
+    let mut p2 = shared.clone();
+    let mut worker = shared;
+
+    // Park worker in relay.waiting.backend.
+    let worker_ctx = WorkerContext::new("worker");
+    let worker_task = tokio::spawn(async move {
+        poll_fn(|cx| {
+            let _ = worker.poll_ready(cx, &worker_ctx);
+            match worker.poll_next(cx, &worker_ctx) {
+                Poll::Ready(Some(Ok(task))) => Poll::Ready(task.args),
+                Poll::Ready(other) => panic!("unexpected worker result: {other:?}"),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Put p1 and p2 into waiting.line so others_in_line(&p1) == true.
+    store.set(|state| state.full = true);
+    assert!(p1.poll_ready_unpin(&mut noop()).is_pending());
+    assert!(p2.poll_ready_unpin(&mut noop()).is_pending());
+
+    // Switch to 2-step readiness and arm trigger so backend wakes during p1's self-wake poll.
+    store.set(|state| {
+        state.full = false;
+        state.two_steps = true;
+    });
+    trigger.store(true, Ordering::Release);
+
+    assert!(p1.poll_ready_unpin(&mut noop()).is_ready());
+    let task_id = tokio::time::timeout(Duration::from_millis(500), worker_task)
+        .await
+        .expect("parked worker hung because 2-step poll_room clobbered backend wakeup")
+        .unwrap();
+    assert_eq!(task_id, 99);
+}
