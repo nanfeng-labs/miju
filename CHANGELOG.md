@@ -4,6 +4,8 @@
 
 ## [0.4.2](https://github.com/nanfeng-labs/miju/releases/tag/v0.4.2)
 
+- bump: to v0.4.2 ([#224](https://github.com/nanfeng-labs/miju/pull/224))
+
 ### Fixes
 
 - **Core, pipes, and persistence:** isolate stalling leftover flush errors in `Turn` and `Pipe`; retry failed lifecycle hooks without double-closing backends; harden `BackoffStrategy` timers and jitter; add opt-in `TaskEvent::Reschedule` support on `TaskPersistLayer` and wake sibling streams on `Persisted` close; enable `LongRunningConfig` timeouts without the `sleep` feature; stop paused workers on monitor shutdown; preserve `TaskId` and status details on core helpers. ([#223](https://github.com/nanfeng-labs/miju/pull/223))
