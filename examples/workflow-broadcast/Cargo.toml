@@ -11,8 +11,8 @@ description = "Demonstrates one publication delivered to three workers that each
 
 [dependencies]
 futures-util = { version = "0.3.34", default-features = false }
-miju = { version = "0.4.1", default-features = false, features = ["catch-panic", "tracing"] }
-miju-workflow = { version = "0.4.1" }
+miju = { version = "0.4.2", default-features = false, features = ["catch-panic", "tracing"] }
+miju-workflow = { version = "0.4.2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.53.2", default-features = false, features = ["macros", "rt-multi-thread", "sync", "time"] }

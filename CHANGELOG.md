@@ -2,7 +2,14 @@
 
 ## [Unreleased]
 
-- fix: resolve core, middleware, storage, and workflow bugs for v0.4.2 ([#223](https://github.com/nanfeng-labs/miju/pull/223))
+## [0.4.2](https://github.com/nanfeng-labs/miju/releases/tag/v0.4.2)
+
+### Fixes
+
+- **Core, pipes, and persistence:** isolate stalling leftover flush errors in `Turn` and `Pipe`; retry failed lifecycle hooks without double-closing backends; harden `BackoffStrategy` timers and jitter; add opt-in `TaskEvent::Reschedule` support on `TaskPersistLayer` and wake sibling streams on `Persisted` close; enable `LongRunningConfig` timeouts without the `sleep` feature; stop paused workers on monitor shutdown; preserve `TaskId` and status details on core helpers. ([#223](https://github.com/nanfeng-labs/miju/pull/223))
+- **Middleware (`miju`):** walk error source chains in `RetryPolicy`, `SentryLayer`, and lifecycle classification; remove unsafe drop in `CatchPanicLayer`; fix minimal `sentry-core` mode scoping and router/config edge cases. ([#223](https://github.com/nanfeng-labs/miju/pull/223))
+- **Codecs and file storage:** add `MsgPackNamedCodec` and bounded `BincodeCodec` decode limits; preserve typed `TaskId`s and CSV idempotency keys across reopen; harden `Shared` metadata propagation and legacy keyed CSV compatibility. ([#223](https://github.com/nanfeng-labs/miju/pull/223))
+- **Workflows:** fix `RepeatUntil`, `FilterMap`, `Fold`, `Graph`, and `StoreResults` edge cases, and implement `Vacuum` on `InMemoryWorkflow`. ([#223](https://github.com/nanfeng-labs/miju/pull/223))
 
 ## [0.4.1](https://github.com/nanfeng-labs/miju/releases/tag/v0.4.1)
 
