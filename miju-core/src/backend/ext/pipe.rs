@@ -210,6 +210,8 @@ pub struct Pipe<Dst, S> {
     /// Since somebody took one of the moved tasks.
     idle: Idle,
     writes: Writes,
+    /// Keeps closing workers from being starved by another worker sending on the same pipe.
+    closing_grace: Option<AssertUnwindSafe<Delay>>,
 }
 
 /// The flushes through the pipe. A destination that writes may be unable to hand out a
@@ -414,6 +416,7 @@ impl<S, Dst> Pipe<Dst, S> {
             max_waiting: MAX_WAITING,
             idle: Idle::default(),
             writes: Writes::default(),
+            closing_grace: None,
         }
     }
 
@@ -695,7 +698,8 @@ impl Room {
             return Poll::Pending;
         };
         self.gave_way = gave_way;
-        self.note_flush(turns, result.is_ok());
+        let keep_backoff = result.is_err() && !user.is_due() && user.sends_batches();
+        self.note_flush(turns, result.is_ok(), keep_backoff);
         Poll::Ready(
             if user.is_due() || turns.has_failed(user) && result.is_ok() {
                 turns.finish(user, result)
@@ -785,12 +789,12 @@ impl Room {
     }
 
     /// Notes a flush. If the sink had no room, everyone who waits asks again after it.
-    fn note_flush(&mut self, turns: &Turns, succeeded: bool) {
+    fn note_flush(&mut self, turns: &Turns, succeeded: bool, keep_backoff: bool) {
         self.flushing = None;
         if !self.full {
             return;
         }
-        if !succeeded {
+        if !succeeded && !keep_backoff {
             // Whoever asks again after the error wants to try again.
             self.retry = None;
         } else if let Some(retry) = &mut self.retry {
@@ -816,7 +820,11 @@ impl Room {
         other: &mut Handle,
         result: Result<(), PipeError>,
     ) -> Result<(), PipeError> {
-        self.note_flush(turns, result.is_ok());
+        let swallowed_err = result.is_err()
+            && !user.is_due()
+            && !turns.has_failed(user)
+            && (other.is_due() || turns.has_failed(other));
+        self.note_flush(turns, result.is_ok(), swallowed_err);
         let result = if user.is_due() || turns.has_failed(user) {
             turns.finish(user, result)
         } else if other.is_due() || turns.has_failed(other) {
@@ -941,6 +949,7 @@ where
             max_waiting,
             idle,
             writes,
+            closing_grace,
         } = self;
         let _notify = NotifyOnDrop::new(&turns.relay);
         if turns.relay.take_event() {
@@ -988,7 +997,25 @@ where
             let yields_to_others = has_none && turns.relay.others_in_line(piped);
             let yields_to_backend =
                 has_none && backend_woken && !*source_done && !at_limit && !yields_to_others;
-            let sends_none = *source_done || at_limit || yields_to_others || yields_to_backend;
+            let mut closing_active = turns.relay.is_sink_closing(piped);
+            if let Some(timer) = closing_grace.as_mut() {
+                let relay = waker_ref(&turns.relay);
+                if timer
+                    .poll_unpin(&mut Context::from_waker(&relay))
+                    .is_ready()
+                {
+                    *closing_grace = None;
+                } else {
+                    closing_active = true;
+                }
+            }
+            let yields_to_close = closing_active
+                || ((has_none || *source_done || at_limit) && turns.relay.is_sink_closing(pushed));
+            let sends_none = *source_done
+                || at_limit
+                || yields_to_others
+                || yields_to_backend
+                || yields_to_close;
             if sends_none {
                 turns.relay.leave_line(piped);
                 idle_since.get_or_insert_with(Instant::now);
@@ -1006,7 +1033,12 @@ where
                 result
             };
             ready!(turns.poll_turn(piped, purpose, turn_flush, into_cx))?;
-            if yields_to_backend && !piped.is_due() && !room.full {
+            if (yields_to_backend || yields_to_close)
+                && !piped.is_due()
+                && !turns.has_failed(piped)
+                && !room.full
+                && !room.has_room
+            {
                 return Poll::Ready(Ok(()));
             }
 
@@ -1074,7 +1106,15 @@ where
                         moves += 1;
                         trace!("poll_next: task sent to destination");
                     }
-                    Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(inner(e))),
+                    Poll::Ready(Some(Err(e))) => {
+                        if room.has_room
+                            && !piped.is_due()
+                            && flush_for_room(|| flush(into, into_cx)).0.is_ready()
+                        {
+                            room.has_room = false;
+                        }
+                        return Poll::Ready(Err(inner(e)));
+                    }
                     Poll::Ready(None) => {
                         trace!("poll_next: source closed");
                         *source_done = true;
@@ -1096,8 +1136,9 @@ where
             // Without tasks in the sink, the pipe asks for nothing.
             let (flushed, gave_way) = flush_for_room(|| flush(into, into_cx));
             let result = ready!(flushed);
+            room.has_room = false;
             room.gave_way = gave_way;
-            if *source_done || at_limit || yields_to_others {
+            if result.is_ok() && (*source_done || at_limit || yields_to_others) {
                 if !at_limit {
                     // Whoever still waits asks again now. At the limit, the pipe may have
                     // tasks again after this flush, and lets the others go first.
@@ -1181,7 +1222,12 @@ where
         // when the pipe has sends of its own outstanding, so another producer's
         // write result stays with that producer.
         let Self {
-            into, turns, piped, ..
+            into,
+            turns,
+            piped,
+            room,
+            closing_grace,
+            ..
         } = self;
         let _notify = NotifyOnDrop::new(&turns.relay);
         let waker = turns
@@ -1191,14 +1237,34 @@ where
             // A producer may have completed the flush for the pipe.
             turns.collect::<PipeError>(piped)?;
             if !piped.is_due() {
+                if room.has_room {
+                    let (flushed, _) =
+                        flush_for_room(|| TSink::poll_flush(Pin::new(&mut *into), cx));
+                    let result = ready!(flushed);
+                    room.has_room = false;
+                    return Poll::Ready(result.map_err(inner));
+                }
                 return Poll::Ready(Ok(()));
             }
+            turns.wait_for_owner();
             trace!("poll_close: flushing tasks sent to destination");
             note_earlier(Earlier::Unknown);
-            let result = ready!(TSink::poll_flush(Pin::new(&mut *into), cx));
+            let Poll::Ready(result) = TSink::poll_flush(Pin::new(&mut *into), cx) else {
+                let timer =
+                    closing_grace.get_or_insert_with(|| AssertUnwindSafe(Delay::new(PATIENCE)));
+                timer.reset(PATIENCE);
+                let relay = waker_ref(&turns.relay);
+                let _ = timer.poll_unpin(&mut Context::from_waker(&relay));
+                return Poll::Pending;
+            };
+            room.has_room = false;
             Poll::Ready(turns.finish(piped, result.map_err(inner)))
         });
-        if let Err(e) = ready!(flushed) {
+        let flush_result = ready!(flushed);
+        if closing_grace.take().is_some() {
+            turns.relay.wake_all();
+        }
+        if let Err(e) = flush_result {
             trace!(error = ?e, "poll_close: destination flush failed");
             return Poll::Ready(Err(e));
         }
@@ -2318,7 +2384,7 @@ mod tests {
         fn wait_long(pipe: &mut Pipe<MemoryStorage<u32>, impl Sized>) -> Duration {
             for is_shortened in [false, true].repeat(20) {
                 pipe.room.retry().is_shortened = is_shortened;
-                pipe.room.note_flush(&pipe.turns, true);
+                pipe.room.note_flush(&pipe.turns, true, false);
             }
             pipe.room.retry().ends - Instant::now()
         }

@@ -361,6 +361,12 @@ impl WakeRelay {
 
     /// Takes the others out of the line, until they wait for the sink again. The worker keeps
     /// its place, for the next time that a producer waits for it for long.
+    pub(super) fn is_sink_closing(&self, handle: &Handle) -> bool {
+        lock(&self.waiting)
+            .sink
+            .contains_key(&(handle.id, Operation::SinkClose))
+    }
+
     pub(super) fn skip_others(&self, handle: &Handle) {
         let mut waiting = lock(&self.waiting);
         let place = waiting.line.remove(&handle.id);
@@ -1537,9 +1543,7 @@ impl Turns {
             }
             let finished = lock(&self.relay.waiting).sink.remove(&key);
             drop(finished);
-        } else if operation != Operation::SinkClose {
-            // Closing is left out because a slow close beside an idle pipe in the same
-            // task would wake that task again and again.
+        } else {
             handle.waits = true;
         }
         result
