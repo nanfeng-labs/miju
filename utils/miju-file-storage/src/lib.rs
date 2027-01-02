@@ -438,10 +438,12 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
         } else {
             Ok(())
         };
-        // Nobody can receive the outcome for a dropped handle's changes.
-        let _ = self.write_staged(&raw_tasks, &mut pending, |staged| staged.owner.is_none());
-        if own && result.is_ok() {
-            self.last_flush = std::time::Instant::now();
+        if result.is_ok() {
+            // Nobody can receive the outcome for a dropped handle's changes.
+            let _ = self.write_staged(&raw_tasks, &mut pending, |staged| staged.owner.is_none());
+            if own {
+                self.last_flush = std::time::Instant::now();
+            }
         }
         result
     }
@@ -663,11 +665,15 @@ where
         cx: &mut Context<'_>,
         _: &WorkerContext,
     ) -> Poll<Result<(), Self::Error>> {
-        if self.lock.try_read().is_ok() {
-            Poll::Ready(Ok(()))
-        } else {
-            cx.waker().wake_by_ref();
-            Poll::Pending
+        match self.lock.try_read() {
+            Ok(_) => Poll::Ready(Ok(())),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                Poll::Ready(Err(FileStorageError::PoisonedLock))
+            }
         }
     }
 
@@ -1078,7 +1084,7 @@ impl Adapter for CsvAdapter {
                 return supported;
             }
 
-            return true; // this line is the header, skip it
+            return false;
         }
 
         false
