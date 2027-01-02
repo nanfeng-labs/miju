@@ -1070,10 +1070,7 @@ async fn publish_contains_panic_payload_whose_drop_panics() {
     impl Sink<Task<Vec<u8>>> for PanickingPayloadSink {
         type Error = std::io::Error;
 
-        fn poll_ready(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-        ) -> Poll<Result<(), Self::Error>> {
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
             if self.panics {
                 std::panic::panic_any(PanickingPayload)
             }
@@ -1085,17 +1082,11 @@ async fn publish_contains_panic_payload_whose_drop_panics() {
             Ok(())
         }
 
-        fn poll_flush(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-        ) -> Poll<Result<(), Self::Error>> {
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_close(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-        ) -> Poll<Result<(), Self::Error>> {
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
             Poll::Ready(Ok(()))
         }
     }
