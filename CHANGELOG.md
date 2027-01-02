@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- fix: resolve remaining P2/P3 bugs in core, workflow, and file-storage ([#221](https://github.com/nanfeng-labs/miju/pull/221))
 - fix: resolve P1 sink/pipe bugs and complete Contained coverage ([#220](https://github.com/nanfeng-labs/miju/pull/220))
 
 ## [0.4.0](https://github.com/nanfeng-labs/miju/releases/tag/v0.4.0)
