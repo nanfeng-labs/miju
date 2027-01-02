@@ -146,7 +146,7 @@ use std::{
 use crate::backend::turn::{
     Earlier, Handle, IdleEnd, NotifyOnDrop, Operation, PATIENCE, PassOn, PausePolls, Purpose,
     Turns, WRITES_PER_WAIT, current_send_id, flush_for_room, give_way, is_for_room, note_accepted,
-    note_accepted_tls,
+    note_accepted_tls, note_earlier,
 };
 use crate::backend::*;
 use crate::error::BoxDynError;
@@ -1194,6 +1194,7 @@ where
                 return Poll::Ready(Ok(()));
             }
             trace!("poll_close: flushing tasks sent to destination");
+            note_earlier(Earlier::Unknown);
             let result = ready!(TSink::poll_flush(Pin::new(&mut *into), cx));
             Poll::Ready(turns.finish(piped, result.map_err(inner)))
         });
@@ -1318,11 +1319,13 @@ impl<Dst, S> Pipe<Dst, S> {
                         // The sink holds nothing since the last flush.
                         return Poll::Ready(Ok(()));
                     }
+                    note_earlier(Earlier::Unknown);
                     let result = ready!(flush(into, cx));
                     room.gave_way = is_for_room();
                     room.finish(turns, pushed, piped, result)
                 }
                 Operation::SinkClose => {
+                    note_earlier(Earlier::Unknown);
                     let result = ready!(into.poll_close_unpin(cx));
                     turns.finish_close(pushed, result.map_err(inner))
                 }

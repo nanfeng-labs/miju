@@ -44,6 +44,7 @@
 use crate::backend::finalize::Ephemeral;
 use crate::backend::turn::{
     Earlier, Handle, NotifyOnDrop, Operation, PassOn, Purpose, Submission, Turns, note_accepted,
+    note_earlier,
 };
 use crate::backend::{Backend, BackendConfig, TryNewBackend};
 use crate::error::BoxDynError;
@@ -214,18 +215,20 @@ type PollHolder = (
 /// Declare it before the `inner` lock guard so `inner` unlocks before waiters wake.
 struct PollHolderGuard<'a> {
     holder: &'a PollHolder,
-    active: bool,
+    tid: Option<std::thread::ThreadId>,
 }
 
 impl Drop for PollHolderGuard<'_> {
     fn drop(&mut self) {
-        if self.active {
+        if let Some(tid) = self.tid {
             let mut guard = self
                 .holder
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = None;
+            if *guard == Some(tid) {
+                *guard = None;
+            }
             self.holder.1.notify_all();
         }
     }
@@ -363,7 +366,7 @@ impl<Args> MemorySink<Args> {
         let _notify = NotifyOnDrop::new(&self.turns.relay);
         let mut poll_holder = PollHolderGuard {
             holder: &self.poll_holder,
-            active: false,
+            tid: None,
         };
         let mut sink = {
             let mut holder = self
@@ -376,8 +379,9 @@ impl<Args> MemorySink<Args> {
                 Self::poll_retry(&mut self.lock_retry, cx);
                 return Poll::Pending;
             };
-            *holder = Some(std::thread::current().id());
-            poll_holder.active = true;
+            let tid = std::thread::current().id();
+            *holder = Some(tid);
+            poll_holder.tid = Some(tid);
             sink
         };
         self.lock_retry = None;
@@ -393,10 +397,12 @@ impl<Args> MemorySink<Args> {
             }
             Poll::Ready(match operation {
                 Operation::SinkFlush => {
+                    note_earlier(Earlier::Unknown);
                     let result = ready!(sink.poll_flush_unpin(cx));
                     turns.finish(handle, result)
                 }
                 Operation::SinkClose => {
+                    note_earlier(Earlier::Unknown);
                     let result = ready!(sink.poll_close_unpin(cx));
                     turns.finish_close(handle, result)
                 }
