@@ -510,6 +510,9 @@ both! {
     retry_that_waited => a_finished_memory_sink_retry_holds_up_nobody, a_finished_shared_retry_holds_up_nobody;
     looping_producers => looping_memory_sink_producers_all_advance, looping_shared_producers_all_advance;
     random_use => random_use_of_memory_sink_handles, random_use_of_shared_handles;
+    stale_failed_leftover => a_stale_failed_memory_sink_does_not_steal_leftover_error, a_stale_failed_shared_does_not_steal_leftover_error;
+    stale_failed_active_owner => a_stale_failed_memory_sink_does_not_barge_into_owner_flush, a_stale_failed_shared_does_not_barge_into_owner_flush;
+    collected_stale_failure => a_collected_stale_memory_sink_failure_does_not_steal_later_error, a_collected_stale_shared_failure_does_not_steal_later_error;
 }
 
 fn noop() -> Context<'static> {
@@ -848,11 +851,16 @@ async fn earlier_waiter<H: Handle>(store: Store, mut a: H) {
 
 async fn retry_that_waited<H: Handle>(store: Store, mut a: H) {
     let mut b = a.clone();
-    store.set(|state| state.bad = Some(13));
+    store.set(|state| {
+        state.keeps_failed = true;
+        state.down = true;
+    });
     assert!(b.send(Task::new(13)).await.is_err());
-    a.send(Task::new(1)).await.unwrap();
     a.feed(Task::new(2)).await.unwrap();
-    store.set(|state| state.shut = true);
+    store.set(|state| {
+        state.down = false;
+        state.shut = true;
+    });
     let mut retry = b.flush();
     assert!(poll_once(&mut retry).is_pending());
     store.set(|state| state.shut = false);
@@ -2038,6 +2046,101 @@ async fn an_idle_pipe_rests_when_readiness_takes_two_polls() {
             polls += 1;
             assert!(polls < 10, "{failed}");
             assert!(poll_worker(&mut pipe, &mut Context::from_waker(&waker)).is_none());
+        }
+    }
+}
+
+/// Nested pipes whose sources are idle must also rest when the destination takes two
+/// polls to become ready, and must still deliver tasks sent later on either source.
+#[tokio::test]
+async fn an_idle_nested_pipe_rests_when_readiness_takes_two_polls() {
+    async fn check<B: Backend<Error: Debug>>(
+        store: Store,
+        mut pipe: B,
+        tx1: futures_channel::mpsc::UnboundedSender<Result<u32, Infallible>>,
+        tx2: futures_channel::mpsc::UnboundedSender<Result<u32, Infallible>>,
+        label: &str,
+    ) {
+        let notify = Arc::new(Notify::default());
+        let waker = futures_util::task::waker(notify.clone());
+        let worker = WorkerContext::new("worker");
+        let mut polls = 0usize;
+
+        // Idle period: must rest instead of spinning on the two-step readiness sink.
+        let idle = async {
+            loop {
+                polls += 1;
+                assert!(polls < 20, "{label} spun for {polls} polls while idle");
+                let _ = Backend::poll_ready(&mut pipe, &mut Context::from_waker(&waker), &worker);
+                let _ = pipe.poll_next(&mut Context::from_waker(&waker), &worker);
+                notify.0.notified().await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(150), idle).await;
+        assert!(polls < 20, "{label} spun for {polls} polls while idle");
+
+        // Tasks arriving later on either source must still be moved and flushed promptly.
+        async fn wait_for<B: Backend<Error: Debug>>(
+            pipe: &mut B,
+            store: &Store,
+            notify: &Notify,
+            waker: &Waker,
+            worker: &WorkerContext,
+            expected: &[u32],
+            label: &str,
+        ) {
+            let mut extra_polls = 0usize;
+            loop {
+                extra_polls += 1;
+                assert!(
+                    extra_polls < 50,
+                    "{label} spun for {extra_polls} polls waiting for {expected:?}"
+                );
+                let _ = Backend::poll_ready(pipe, &mut Context::from_waker(waker), worker);
+                let _ = pipe.poll_next(&mut Context::from_waker(waker), worker);
+                if store.stored() == expected {
+                    break;
+                }
+                notify.0.notified().await;
+            }
+        }
+
+        tx2.unbounded_send(Ok(202)).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for(&mut pipe, &store, &notify, &waker, &worker, &[202], label),
+        )
+        .await
+        .expect("S2 task was not delivered promptly");
+
+        tx1.unbounded_send(Ok(101)).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for(
+                &mut pipe,
+                &store,
+                &notify,
+                &waker,
+                &worker,
+                &[202, 101],
+                label,
+            ),
+        )
+        .await
+        .expect("S1 task was not delivered promptly");
+    }
+
+    for shared_outer in [false, true] {
+        let store = Store::default();
+        store.set(|state| state.two_steps = true);
+        let (tx1, rx1) = futures_channel::mpsc::unbounded::<Result<u32, Infallible>>();
+        let (tx2, rx2) = futures_channel::mpsc::unbounded::<Result<u32, Infallible>>();
+        let inner = rx2.pipe_to(backend!(store.clone()));
+        let outer = rx1.pipe_to(inner);
+        if shared_outer {
+            check(store, outer.shared(), tx1, tx2, "shared nested pipe").await;
+        } else {
+            check(store, outer, tx1, tx2, "nested pipe").await;
         }
     }
 }
@@ -4365,12 +4468,18 @@ async fn a_memory_sink_send_that_was_promised_readiness_is_accepted() {
         let mut a = memory_sink(store.clone());
         let mut b = a.clone();
         if retry {
-            store.set(|state| state.fail_next = true);
+            store.set(|state| {
+                state.keeps_failed = true;
+                state.down = true;
+            });
             assert!(b.send(Task::new(9)).await.is_err());
         }
         a.feed(keyed(1)).await.unwrap();
         assert!(a.poll_ready_unpin(&mut noop()).is_ready());
-        store.set(|state| state.shut = true);
+        store.set(|state| {
+            state.down = false;
+            state.shut = true;
+        });
         if !retry {
             b.start_send_unpin(keyed(2)).unwrap();
         }
@@ -4390,7 +4499,8 @@ async fn a_memory_sink_send_that_was_promised_readiness_is_accepted() {
         store.set(|state| state.shut = false);
         soon(flush).await.unwrap();
         soon(a.flush()).await.unwrap();
-        assert_eq!(store.stored(), [1, 3]);
+        let expected: &[_] = if retry { &[9, 1, 3] } else { &[1, 3] };
+        assert_eq!(store.stored(), expected);
     }
 }
 
@@ -4666,4 +4776,82 @@ async fn one_task_can_feed_two_handles_before_it_reads() {
         }
     })
     .await;
+}
+
+async fn stale_failed_leftover<H: Handle>(store: Store, mut a: H) {
+    let mut b = a.clone();
+    store.set(|state| state.bad = Some(1));
+    assert!(a.send(Task::new(1)).await.is_err());
+
+    // `b` flushes `a`'s empty leftover cleanly, then fails with its own leftover task 2.
+    store.set(|state| {
+        state.bad = Some(2);
+        state.keeps_failed = true;
+    });
+    assert!(soon(b.send(Task::new(2))).await.is_err());
+
+    // `a`'s earlier failure was already cleared by `b`'s successful flush; `a.flush()` must
+    // neither steal `b`'s error nor clear `b`'s leftover.
+    soon(a.flush())
+        .await
+        .expect("stale failed handle must not steal another handle's leftover error");
+    assert!(
+        soon(b.flush()).await.is_err(),
+        "b must still observe its own leftover failure"
+    );
+    store.set(|state| state.bad = None);
+    soon(b.flush()).await.unwrap();
+    assert_eq!(store.stored(), [2]);
+}
+
+async fn stale_failed_active_owner<H: Handle>(store: Store, mut a: H) {
+    let mut b = a.clone();
+    store.set(|state| state.bad = Some(1));
+    assert!(a.send(Task::new(1)).await.is_err());
+
+    // `b` flushes cleanly, then holds an unflushed batch while the store is shut.
+    store.set(|state| state.bad = None);
+    soon(b.send(Task::new(2))).await.unwrap();
+    store.set(|state| state.shut = true);
+    b.feed(Task::new(3)).await.unwrap();
+
+    // `a` is idle with a stale failure and must not barge into `b`'s active flush.
+    assert!(
+        matches!(poll_once(&mut a.flush()), Poll::Ready(Ok(()))),
+        "stale failed handle barged into another handle's active batch"
+    );
+    assert_eq!(store.stored(), [2]);
+    store.set(|state| state.shut = false);
+    soon(b.flush()).await.unwrap();
+    assert_eq!(store.stored(), [2, 3]);
+}
+
+async fn collected_stale_failure<H: Handle>(store: Store, mut a: H) {
+    let mut b = a.clone();
+    store.set(|state| state.bad = Some(1));
+    a.feed(Task::new(1)).await.unwrap();
+
+    // `b` flushes `a`'s task 1 (settling `a` with an error), then flushes cleanly and sends 2.
+    soon(b.send(Task::new(2))).await.unwrap();
+
+    // `b` now fails with its own kept leftover task 3.
+    store.set(|state| {
+        state.bad = Some(3);
+        state.keeps_failed = true;
+    });
+    assert!(soon(b.send(Task::new(3))).await.is_err());
+
+    // `a` collects its own settled error for task 1, then retries flush: it must not steal
+    // `b`'s leftover error for task 3.
+    assert!(soon(a.flush()).await.is_err());
+    soon(a.flush())
+        .await
+        .expect("collected stale failure must not steal later handle's error");
+    assert!(
+        soon(b.flush()).await.is_err(),
+        "b must still observe its own leftover failure"
+    );
+    store.set(|state| state.bad = None);
+    soon(b.flush()).await.unwrap();
+    assert_eq!(store.stored(), [2, 3]);
 }

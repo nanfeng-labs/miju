@@ -44,6 +44,7 @@
 use crate::backend::finalize::Ephemeral;
 use crate::backend::turn::{
     Earlier, Handle, NotifyOnDrop, Operation, PassOn, Purpose, Submission, Turns, note_accepted,
+    note_earlier,
 };
 use crate::backend::{Backend, BackendConfig, TryNewBackend};
 use crate::error::BoxDynError;
@@ -205,6 +206,34 @@ type ArcMemorySink<Args> = Arc<
     Mutex<Box<dyn Sink<Task<Args>, Error = MemoryStorageError> + Send + Sync + Unpin + 'static>>,
 >;
 
+type PollHolder = (
+    std::sync::Mutex<Option<std::thread::ThreadId>>,
+    std::sync::Condvar,
+);
+
+/// Clears the active `poll_sink` holder after the underlying `inner` lock is dropped.
+/// Declare it before the `inner` lock guard so `inner` unlocks before waiters wake.
+struct PollHolderGuard<'a> {
+    holder: &'a PollHolder,
+    tid: Option<std::thread::ThreadId>,
+}
+
+impl Drop for PollHolderGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tid) = self.tid {
+            let mut guard = self
+                .holder
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard == Some(tid) {
+                *guard = None;
+            }
+            self.holder.1.notify_all();
+        }
+    }
+}
+
 /// Memory sink for sending tasks to the in-memory backend
 ///
 /// Each handle gets the result of its own tasks. The underlying sink reports one
@@ -262,6 +291,7 @@ pub struct MemorySink<Args> {
     lock_retry: Option<Delay>,
     readiness: Arc<Mutex<()>>,
     ready: Option<OwnedMutexGuard<()>>,
+    poll_holder: Arc<PollHolder>,
 }
 
 fn sink_is_busy() -> MemoryStorageError {
@@ -286,6 +316,7 @@ impl<Args> MemorySink<Args> {
             lock_retry: None,
             readiness: Default::default(),
             ready: None,
+            poll_holder: Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new())),
         }
     }
 
@@ -320,7 +351,7 @@ impl<Args> MemorySink<Args> {
         };
         if permit.is_none() && !closes {
             let flushes = operation == Operation::SinkFlush;
-            if flushes && !self.handle.is_due() && !self.handle.has_failed() {
+            if flushes && !self.handle.is_due() && !self.turns.has_failed(&self.handle) {
                 return Poll::Ready(Ok(()));
             }
             // The holder of the permit may be idle, and it does not flush what
@@ -333,9 +364,25 @@ impl<Args> MemorySink<Args> {
         }
 
         let _notify = NotifyOnDrop::new(&self.turns.relay);
-        let Some(mut sink) = self.inner.try_lock() else {
-            Self::poll_retry(&mut self.lock_retry, cx);
-            return Poll::Pending;
+        let mut poll_holder = PollHolderGuard {
+            holder: &self.poll_holder,
+            tid: None,
+        };
+        let mut sink = {
+            let mut holder = self
+                .poll_holder
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(sink) = self.inner.try_lock() else {
+                drop(holder);
+                Self::poll_retry(&mut self.lock_retry, cx);
+                return Poll::Pending;
+            };
+            let tid = std::thread::current().id();
+            *holder = Some(tid);
+            poll_holder.tid = Some(tid);
+            sink
         };
         self.lock_retry = None;
         let purpose = match operation {
@@ -350,10 +397,12 @@ impl<Args> MemorySink<Args> {
             }
             Poll::Ready(match operation {
                 Operation::SinkFlush => {
+                    note_earlier(Earlier::Unknown);
                     let result = ready!(sink.poll_flush_unpin(cx));
                     turns.finish(handle, result)
                 }
                 Operation::SinkClose => {
+                    note_earlier(Earlier::Unknown);
                     let result = ready!(sink.poll_close_unpin(cx));
                     turns.finish_close(handle, result)
                 }
@@ -361,10 +410,6 @@ impl<Args> MemorySink<Args> {
                     let result = ready!(turns.poll_room(handle, &mut **sink, cx));
                     if result.is_ok() {
                         self.ready = permit;
-                    } else {
-                        // The sink may have lost accepted tasks. Without their keys a
-                        // retry is not dropped as a duplicate of a task never stored.
-                        turns.release_keys();
                     }
                     result
                 }
@@ -404,6 +449,7 @@ impl<Args> Clone for MemorySink<Args> {
             lock_retry: None,
             readiness: Arc::clone(&self.readiness),
             ready: None,
+            poll_holder: Arc::clone(&self.poll_holder),
         }
     }
 }
@@ -459,7 +505,34 @@ impl<Args> Sink<Task<Args>> for MemorySink<Args> {
         let send_id = item.ensure_send_id();
 
         let _notify = NotifyOnDrop::new(&turns.relay);
-        if let Some(mut sink) = permit.as_ref().and_then(|_| this.inner.try_lock()) {
+        let sink = permit.as_ref().and_then(|_| {
+            let current = std::thread::current().id();
+            loop {
+                if let Some(sink) = this.inner.try_lock() {
+                    return Some(sink);
+                }
+                let holder = this
+                    .poll_holder
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(sink) = this.inner.try_lock() {
+                    return Some(sink);
+                }
+                match *holder {
+                    Some(tid) if tid != current => {
+                        drop(
+                            this.poll_holder
+                                .1
+                                .wait(holder)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        );
+                    }
+                    _ => return None,
+                }
+            }
+        });
+        if let Some(mut sink) = sink {
             let collected = turns.collect::<MemoryStorageError>(handle);
             collected.inspect_err(|_| meaning.note())?;
             // Without readiness, or after a close, it can be another handle's turn.

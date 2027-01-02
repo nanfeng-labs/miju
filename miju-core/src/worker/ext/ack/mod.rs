@@ -183,10 +183,19 @@ where
         let future = self.inner.call(task);
         let mut acknowledger = self.acknowledger.clone();
         Box::pin(async move {
-            let res = future.await.map_err(|e| e.into());
-            if !matches!(&res, Err(e) if TaskLifecycleError::is_duplicate(e)) {
-                acknowledger.ack(&res, &ctx).await?;
-            }
+            let res = crate::contain::Contained::new(future)
+                .await
+                .map_err(|e| e.into());
+            let ack_res = if !matches!(&res, Err(e) if TaskLifecycleError::is_duplicate(e)) {
+                let ack = acknowledger.ack(&res, &ctx);
+                crate::contain::Contained::new(ack)
+                    .await
+                    .map_err(BoxDynError::from)
+            } else {
+                Ok(())
+            };
+            crate::contain::drop_contained(acknowledger);
+            ack_res?;
             res
         })
     }

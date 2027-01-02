@@ -405,6 +405,7 @@ impl<B: WireFormatBackend> Shared<B> {
             if operation == Operation::SinkReady {
                 return turns.poll_room(handle, &mut *guard, cx);
             }
+            note_earlier(Earlier::Unknown);
             let result = ready!(guard.poll_flush_unpin(cx));
             Poll::Ready(turns.finish(handle, result))
         });

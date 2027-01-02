@@ -18,6 +18,29 @@ impl<F> Contained<F> {
     pub(crate) fn new(future: F) -> Self {
         Self(Some(future))
     }
+
+    pub(crate) fn get_ref(&self) -> Option<&F> {
+        self.0.as_ref()
+    }
+
+    pub(crate) fn get_mut(&mut self) -> Option<&mut F>
+    where
+        F: Unpin,
+    {
+        self.0.as_mut()
+    }
+}
+
+/// Drops `value`, catching any panic from its destructor so a caller's finished
+/// result or sibling destructors are never lost.
+pub(crate) fn drop_contained<T>(value: T) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
+        error!("the destructor of a value panicked");
+        if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            // Dropping this one could panic again, so leak it.
+            let _leaked = std::mem::ManuallyDrop::new(nested);
+        }
+    }
 }
 
 #[pin_project::pinned_drop]

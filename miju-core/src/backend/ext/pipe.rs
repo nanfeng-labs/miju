@@ -146,7 +146,7 @@ use std::{
 use crate::backend::turn::{
     Earlier, Handle, IdleEnd, NotifyOnDrop, Operation, PATIENCE, PassOn, PausePolls, Purpose,
     Turns, WRITES_PER_WAIT, current_send_id, flush_for_room, give_way, is_for_room, note_accepted,
-    note_accepted_tls,
+    note_accepted_tls, note_earlier,
 };
 use crate::backend::*;
 use crate::error::BoxDynError;
@@ -696,19 +696,21 @@ impl Room {
         };
         self.gave_way = gave_way;
         self.note_flush(turns, result.is_ok());
-        Poll::Ready(if user.is_due() || user.has_failed() && result.is_ok() {
-            turns.finish(user, result)
-        } else if result.is_err() && user.sends_batches() {
-            // The sink has kept tasks whose sender knows the error. It may get room later.
-            self.be_patient();
-            Ok(())
-        } else {
-            // The pipe cannot go on without room, so it gets each error.
-            if result.is_err() {
-                turns.relay.leave_line(user);
-            }
-            result
-        })
+        Poll::Ready(
+            if user.is_due() || turns.has_failed(user) && result.is_ok() {
+                turns.finish(user, result)
+            } else if result.is_err() && user.sends_batches() {
+                // The sink has kept tasks whose sender knows the error. It may get room later.
+                self.be_patient();
+                Ok(())
+            } else {
+                // The pipe cannot go on without room, so it gets each error.
+                if result.is_err() {
+                    turns.relay.leave_line(user);
+                }
+                result
+            },
+        )
     }
 
     /// Notes whether the sink has room.
@@ -815,9 +817,9 @@ impl Room {
         result: Result<(), PipeError>,
     ) -> Result<(), PipeError> {
         self.note_flush(turns, result.is_ok());
-        let result = if user.is_due() || user.has_failed() {
+        let result = if user.is_due() || turns.has_failed(user) {
             turns.finish(user, result)
-        } else if other.is_due() || other.has_failed() {
+        } else if other.is_due() || turns.has_failed(other) {
             // The sink may have kept tasks of the other user, which got their error.
             Ok(())
         } else {
@@ -975,6 +977,7 @@ where
             let source_waker = SourceWaker::of(source_waker, cx);
             let has_none = !source_waker.may_have_task.load(Ordering::Acquire)
                 && idle_since.is_none_or(|since| since.elapsed() < LONGEST_WAIT_OF_WORKER);
+            let backend_woken = turns.wakers.take_backend_woken();
             // The source may have a task, but the pipe takes none for now.
             let is_unwritten = || unwritten.load(Ordering::Relaxed) >= *max_waiting;
             let mut is_at_limit = || {
@@ -982,8 +985,10 @@ where
                 full || is_unwritten()
             };
             let at_limit = !*source_done && is_at_limit();
-            let sends_none =
-                *source_done || at_limit || has_none && turns.relay.others_in_line(piped);
+            let yields_to_others = has_none && turns.relay.others_in_line(piped);
+            let yields_to_backend =
+                has_none && backend_woken && !*source_done && !at_limit && !yields_to_others;
+            let sends_none = *source_done || at_limit || yields_to_others || yields_to_backend;
             if sends_none {
                 turns.relay.leave_line(piped);
                 idle_since.get_or_insert_with(Instant::now);
@@ -1001,6 +1006,9 @@ where
                 result
             };
             ready!(turns.poll_turn(piped, purpose, turn_flush, into_cx))?;
+            if yields_to_backend && !piped.is_due() && !room.full {
+                return Poll::Ready(Ok(()));
+            }
 
             let from_waker = waker_ref(&source_waker);
             let mut moves = 0;
@@ -1089,7 +1097,7 @@ where
             let (flushed, gave_way) = flush_for_room(|| flush(into, into_cx));
             let result = ready!(flushed);
             room.gave_way = gave_way;
-            if sends_none {
+            if *source_done || at_limit || yields_to_others {
                 if !at_limit {
                     // Whoever still waits asks again now. At the limit, the pipe may have
                     // tasks again after this flush, and lets the others go first.
@@ -1186,6 +1194,7 @@ where
                 return Poll::Ready(Ok(()));
             }
             trace!("poll_close: flushing tasks sent to destination");
+            note_earlier(Earlier::Unknown);
             let result = ready!(TSink::poll_flush(Pin::new(&mut *into), cx));
             Poll::Ready(turns.finish(piped, result.map_err(inner)))
         });
@@ -1295,7 +1304,7 @@ impl<Dst, S> Pipe<Dst, S> {
             }
             Poll::Ready(match operation {
                 Operation::SinkFlush => {
-                    if is_for_room() && !pushed.is_due() && !pushed.has_failed() {
+                    if is_for_room() && !pushed.is_due() && !turns.has_failed(pushed) {
                         if room.full {
                             // Whoever waits for room here flushes the sink.
                             give_way();
@@ -1306,15 +1315,17 @@ impl<Dst, S> Pipe<Dst, S> {
                             room.has_room = false;
                         }
                     }
-                    if room.flushed && !room.gave_way && !pushed.has_failed() {
+                    if room.flushed && !room.gave_way && !turns.has_failed(pushed) {
                         // The sink holds nothing since the last flush.
                         return Poll::Ready(Ok(()));
                     }
+                    note_earlier(Earlier::Unknown);
                     let result = ready!(flush(into, cx));
                     room.gave_way = is_for_room();
                     room.finish(turns, pushed, piped, result)
                 }
                 Operation::SinkClose => {
+                    note_earlier(Earlier::Unknown);
                     let result = ready!(into.poll_close_unpin(cx));
                     turns.finish_close(pushed, result.map_err(inner))
                 }

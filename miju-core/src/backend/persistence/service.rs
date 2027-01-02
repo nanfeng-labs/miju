@@ -152,13 +152,16 @@ where
                     .await?;
             }
 
-            let res = fut.await.map_err(|e| e.into());
+            let res = crate::contain::Contained::new(fut)
+                .await
+                .map_err(|e| e.into());
             if should_ack && !matches!(&res, Err(e) if TaskLifecycleError::is_duplicate(e)) {
                 let status = ctx.status();
                 let result = res
                     .as_ref()
                     .map_err(|e| e.to_string())
                     .and_then(|res| codec.encode(res).map_err(|e| e.to_string()));
+                crate::contain::drop_contained(codec);
                 let attempt = ctx.attempt();
                 sender
                     .send(TaskEvent::Complete(TaskResult {
@@ -168,6 +171,8 @@ where
                         status,
                     }))
                     .await?;
+            } else {
+                crate::contain::drop_contained(codec);
             }
             res
         }

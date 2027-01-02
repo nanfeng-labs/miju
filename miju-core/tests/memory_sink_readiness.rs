@@ -284,3 +284,74 @@ fn idle_worker_stops_while_a_producer_holds_unused_readiness() {
     producer.start_send_unpin(Task::new(9)).unwrap();
     assert_eq!(take(&state), 9);
 }
+
+#[test]
+fn permitted_start_send_waits_for_concurrent_sibling_poll_sink() {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    struct HoldingSink {
+        entered: Arc<Barrier>,
+        hold_close: Arc<AtomicBool>,
+        sent: Arc<Mutex<Vec<u32>>>,
+    }
+
+    impl Sink<Task<u32>> for HoldingSink {
+        type Error = MemoryStorageError;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Task<u32>) -> Result<(), Self::Error> {
+            self.sent.lock().unwrap().push(item.args);
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            if self.hold_close.swap(false, Ordering::AcqRel) {
+                self.entered.wait();
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Poll::Pending
+        }
+    }
+
+    let entered = Arc::new(Barrier::new(2));
+    let hold_close = Arc::new(AtomicBool::new(true));
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let inner = Arc::new(AsyncMutex::new(Box::new(HoldingSink {
+        entered: entered.clone(),
+        hold_close,
+        sent: sent.clone(),
+    }) as _));
+    let mut producer = MemorySink::new(inner);
+    let mut peer = producer.clone();
+
+    // `producer` reserves readiness, as `SinkExt::feed` or `Pipe::poll_next` does before
+    // calling `start_send`.
+    ready(&mut producer);
+
+    // A sibling clone enters `poll_close` (which bypasses the readiness permit) and holds
+    // `inner` while `producer` calls `start_send`.
+    let closer = std::thread::spawn(move || {
+        assert!(
+            peer.poll_close_unpin(&mut Context::from_waker(noop_waker_ref()))
+                .is_pending()
+        );
+    });
+
+    entered.wait();
+    producer
+        .start_send_unpin(Task::new(42))
+        .expect("permitted start_send must wait for concurrent poll_sink instead of failing busy");
+    closer.join().unwrap();
+    assert_eq!(*sent.lock().unwrap(), [42]);
+}

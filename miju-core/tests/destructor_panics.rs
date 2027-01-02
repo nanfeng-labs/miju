@@ -296,3 +296,320 @@ async fn a_finished_long_running_operation_keeps_its_result() {
     assert_eq!(results.load(Ordering::SeqCst), 1);
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn a_finished_closure_handler_keeps_its_result() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let finishes = dropped.clone();
+    let events = WorkerBuilder::new("closure-0")
+        .backend(futures_util::stream::iter((0..TASKS as u32).map(Ok::<_, std::io::Error>)).boxed())
+        .build(move |_: u32| Finishes(Some(()), PanicsOnDrop(finishes.clone())))
+        .stream()
+        .collect::<Vec<_>>();
+    let events = AssertUnwindSafe(events).catch_unwind().await;
+    let events = events.expect("a destructor panic escaped the worker");
+    let succeeded = events
+        .iter()
+        .filter(|event| matches!(event, Ok(Event::Success(_))));
+    assert_eq!(succeeded.count(), TASKS);
+    assert_eq!(dropped.load(Ordering::SeqCst), TASKS);
+
+    // 1-extractor closure path (`impl_service_fn!`)
+    let dropped_1 = Arc::new(AtomicUsize::new(0));
+    let finishes_1 = dropped_1.clone();
+    let events_1 = WorkerBuilder::new("closure-1")
+        .backend(futures_util::stream::iter((0..TASKS as u32).map(Ok::<_, std::io::Error>)).boxed())
+        .build(
+            move |_: u32, _ctx: miju_core::worker::context::WorkerContext| {
+                Finishes(Some(()), PanicsOnDrop(finishes_1.clone()))
+            },
+        )
+        .stream()
+        .collect::<Vec<_>>();
+    let events_1 = AssertUnwindSafe(events_1).catch_unwind().await;
+    let events_1 = events_1.expect("a destructor panic escaped the 1-extractor worker");
+    let succeeded_1 = events_1
+        .iter()
+        .filter(|event| matches!(event, Ok(Event::Success(_))));
+    assert_eq!(succeeded_1.count(), TASKS);
+    assert_eq!(dropped_1.load(Ordering::SeqCst), TASKS);
+}
+
+#[tokio::test]
+async fn a_finished_task_with_ack_keeps_its_result_and_runs_ack() {
+    use miju_core::{
+        task::ExecutionContext,
+        worker::ext::ack::{Acknowledge, AcknowledgementExt},
+    };
+
+    #[derive(Clone)]
+    struct CountingAck {
+        acked: Arc<AtomicUsize>,
+        drop_panics: Option<Arc<AtomicUsize>>,
+    }
+
+    impl Acknowledge<()> for CountingAck {
+        type Error = std::io::Error;
+        type Future = Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send>>;
+
+        fn ack(&mut self, _res: &Result<(), BoxDynError>, _ctx: &ExecutionContext) -> Self::Future {
+            self.acked.fetch_add(1, Ordering::SeqCst);
+            if let Some(dropped) = &self.drop_panics {
+                Box::pin(Finishes(Some(Ok(())), PanicsOnDrop(dropped.clone())))
+            } else {
+                Box::pin(async { Ok(()) })
+            }
+        }
+    }
+
+    // Inner task future panics on drop after finishing.
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let acked = Arc::new(AtomicUsize::new(0));
+    let finishes = dropped.clone();
+    let events = WorkerBuilder::new("acked")
+        .backend(futures_util::stream::iter((0..TASKS as u32).map(Ok::<_, std::io::Error>)).boxed())
+        .ack_with(CountingAck {
+            acked: acked.clone(),
+            drop_panics: None,
+        })
+        .build(tower::service_fn(move |_: miju_core::task::Task<u32>| {
+            Finishes(
+                Some(Ok::<_, WorkerError>(())),
+                PanicsOnDrop(finishes.clone()),
+            )
+        }))
+        .stream()
+        .collect::<Vec<_>>();
+    let events = AssertUnwindSafe(events).catch_unwind().await;
+    let events = events.expect("a destructor panic escaped AcknowledgeService");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Ok(Event::Success(_))))
+            .count(),
+        TASKS
+    );
+    assert_eq!(acked.load(Ordering::SeqCst), TASKS);
+    assert_eq!(dropped.load(Ordering::SeqCst), TASKS);
+
+    // Ack future itself panics on drop after finishing.
+    let ack_dropped = Arc::new(AtomicUsize::new(0));
+    let acked2 = Arc::new(AtomicUsize::new(0));
+    let events2 = WorkerBuilder::new("ack-future-drop")
+        .backend(futures_util::stream::iter((0..TASKS as u32).map(Ok::<_, std::io::Error>)).boxed())
+        .ack_with(CountingAck {
+            acked: acked2.clone(),
+            drop_panics: Some(ack_dropped.clone()),
+        })
+        .build(|_: u32| async {})
+        .stream()
+        .collect::<Vec<_>>();
+    let events2 = AssertUnwindSafe(events2).catch_unwind().await;
+    let events2 = events2.expect("an ack future destructor panic escaped AcknowledgeService");
+    assert_eq!(
+        events2
+            .iter()
+            .filter(|event| matches!(event, Ok(Event::Success(_))))
+            .count(),
+        TASKS
+    );
+    assert_eq!(acked2.load(Ordering::SeqCst), TASKS);
+    assert_eq!(ack_dropped.load(Ordering::SeqCst), TASKS);
+}
+
+#[tokio::test]
+async fn a_finished_task_with_circuit_breaker_keeps_its_result() {
+    use miju_core::worker::ext::circuit_breaker::CircuitBreaker;
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let finishes = dropped.clone();
+    let events = WorkerBuilder::new("breaker")
+        .backend(futures_util::stream::iter((0..TASKS as u32).map(Ok::<_, std::io::Error>)).boxed())
+        .break_circuit()
+        .build(tower::service_fn(move |_: miju_core::task::Task<u32>| {
+            Finishes(
+                Some(Ok::<_, WorkerError>(())),
+                PanicsOnDrop(finishes.clone()),
+            )
+        }))
+        .stream()
+        .collect::<Vec<_>>();
+    let events = AssertUnwindSafe(events).catch_unwind().await;
+    let events = events.expect("a destructor panic escaped CircuitBreakerService");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Ok(Event::Success(_))))
+            .count(),
+        TASKS
+    );
+    assert_eq!(dropped.load(Ordering::SeqCst), TASKS);
+}
+
+#[cfg(feature = "sleep")]
+#[tokio::test]
+async fn task_persist_service_keeps_finished_result_and_emits_completion() {
+    use miju_core::{
+        backend::{
+            codec::Codec,
+            persistence::{Persisted, Persistence, TaskEvent},
+        },
+        task::builder::TaskBuilder,
+        worker::context::WorkerContext,
+    };
+    use tower::Layer;
+    use tower_service::Service;
+
+    #[derive(Clone, Default)]
+    struct DummyPersistence {
+        events: Arc<std::sync::Mutex<Vec<TaskEvent<u32>>>>,
+    }
+
+    impl Persistence for DummyPersistence {
+        type Compact = u32;
+        type Response = u32;
+        type Error = std::io::Error;
+
+        async fn register(&mut self, _: &WorkerContext) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn heartbeat(&mut self, _: &WorkerContext) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn fetch_next(
+            &mut self,
+            _: &WorkerContext,
+        ) -> std::io::Result<Vec<miju_core::task::Task<u32>>> {
+            Ok(Vec::new())
+        }
+        async fn reenqueue_abandoned(
+            &mut self,
+            _: Vec<miju_core::task::Task<u32>>,
+            _: &WorkerContext,
+        ) -> std::io::Result<u64> {
+            Ok(0)
+        }
+        async fn handle_events(
+            &mut self,
+            events: Vec<TaskEvent<u32>>,
+            _: &WorkerContext,
+        ) -> std::io::Result<()> {
+            self.events.lock().unwrap().extend(events);
+            Ok(())
+        }
+        async fn push_tasks(&mut self, _: Vec<miju_core::task::Task<u32>>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct IdentityCodec;
+    impl Codec<u32> for IdentityCodec {
+        type Compact = u32;
+        type Error = std::io::Error;
+        fn encode(&self, value: &u32) -> std::io::Result<u32> {
+            Ok(*value)
+        }
+        fn decode(&self, value: &u32) -> std::io::Result<u32> {
+            Ok(*value)
+        }
+    }
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let finishes = dropped.clone();
+    let persistence = DummyPersistence::default();
+    let mut persisted = Persisted::new(persistence);
+    let layer = persisted.layer(IdentityCodec, 4).persist_results(true);
+    let mut svc = layer.layer(tower::service_fn(move |_: miju_core::task::Task<u32>| {
+        Finishes(
+            Some(Ok::<u32, std::io::Error>(42)),
+            PanicsOnDrop(finishes.clone()),
+        )
+    }));
+    let task = TaskBuilder::new(1u32).task_id(1u64.into()).build();
+    let res = AssertUnwindSafe(svc.call(task)).catch_unwind().await;
+    let res = res.expect("a destructor panic escaped TaskPersistService");
+    assert_eq!(res.unwrap(), 42);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn error_handling_service_keeps_finished_result() {
+    use miju_core::error::ErrorHandlingLayer;
+    use tower::Layer;
+    use tower_service::Service;
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let finishes = dropped.clone();
+    let mut svc = ErrorHandlingLayer::new().layer(tower::service_fn(move |_: u32| {
+        Finishes(
+            Some(Ok::<usize, std::io::Error>(42)),
+            PanicsOnDrop(finishes.clone()),
+        )
+    }));
+    let res = AssertUnwindSafe(svc.call(1)).catch_unwind().await;
+    let res = res.expect("a destructor panic escaped ErrorHandlingService");
+    assert_eq!(res.unwrap(), 42);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn monitor_normal_worker_exit_with_panicking_capture_does_not_restart() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let builds = Arc::new(AtomicUsize::new(0));
+    let monitor = {
+        let (dropped, builds) = (dropped.clone(), builds.clone());
+        Monitor::new()
+            .should_restart(|worker, _| worker.restarts() < 2)
+            .register(move |_| {
+                builds.fetch_add(1, Ordering::SeqCst);
+                let capture = Arc::new(PanicsOnDrop(dropped.clone()));
+                WorkerBuilder::new("finite-panics")
+                    .backend(futures_util::stream::empty::<Result<u32, std::io::Error>>().boxed())
+                    .build(move |_: u32| {
+                        let _capture = &capture;
+                        async {}
+                    })
+            })
+    };
+    let ended = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(5), monitor.run()))
+        .catch_unwind()
+        .await;
+    let ended = ended.expect("a destructor panic escaped Monitor::run");
+    ended
+        .expect("Monitor stalled")
+        .expect("normal worker exit must not become an error");
+    assert_eq!(builds.load(Ordering::SeqCst), 1, "worker must not restart");
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn dropping_an_unpolled_monitor_contains_worker_destructor_panics() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let make_worker = |name: &'static str, dropped: Arc<AtomicUsize>| {
+        let factory_drop = PanicsOnDrop(dropped.clone());
+        move |_| {
+            let _factory_guard = &factory_drop;
+            let capture = Arc::new(PanicsOnDrop(dropped.clone()));
+            WorkerBuilder::new(name)
+                .backend(MemoryStorage::new())
+                .build(move |_: u32| {
+                    let _capture = &capture;
+                    async {}
+                })
+        }
+    };
+    // Two workers, each with both a panicking factory capture and a panicking
+    // worker capture: dropping the unpolled `Monitor::run()` future must not
+    // escape, leak the second worker, or abort with a double panic.
+    let monitor = Monitor::new()
+        .register(make_worker("unpolled-1", dropped.clone()))
+        .register(make_worker("unpolled-2", dropped.clone()));
+    let run = monitor.run();
+    let escaped = catch_unwind(AssertUnwindSafe(|| drop(run))).is_err();
+    assert_eq!(dropped.load(Ordering::SeqCst), 4);
+    assert!(
+        !escaped,
+        "a destructor panic escaped unpolled Monitor::run drop"
+    );
+}

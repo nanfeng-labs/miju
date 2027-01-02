@@ -324,7 +324,7 @@ where
         let success_threshold = self.config.success_threshold;
 
         Box::pin(async move {
-            match future.await {
+            match crate::contain::Contained::new(future).await {
                 Ok(response) => {
                     // Record success
                     if let Ok(mut shared) = stats.write() {

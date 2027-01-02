@@ -1113,9 +1113,9 @@ async fn repeated_refusals_on_a_long_batch_stay_fast() {
     );
 }
 
-/// If a lower `MemorySink` keeps a key open under an earlier send id after the outer
-/// `MemorySink` released it on a `poll_ready` error, a retry under a new send id must not
-/// turn into a false `Ok` when the earlier task later fails.
+/// If a lower `MemorySink` keeps a key open under an earlier send id and an outer
+/// `MemorySink` submits the same key under a new send id, a failure of the earlier task
+/// must not turn into a false `Ok` on the outer sink.
 #[tokio::test]
 async fn retry_hitting_an_open_key_below_does_not_cause_false_ok() {
     let store = Store::default();
@@ -1124,19 +1124,12 @@ async fn retry_hitting_an_open_key_below_does_not_cause_false_ok() {
     let mut sink = memory_sink(lower.clone());
 
     store.set(|s| s.shut = true);
-    sink.feed(keyed(1, "k1")).await.unwrap();
-    // Force `sink`'s flush to fail on readiness while `lower` keeps `k1` open.
-    store.set(|s| {
-        s.shut = false;
-        s.unready = true;
-    });
-    assert!(sink.poll_ready_unpin(&mut noop()).is_ready());
-    let _ = sink.flush().await;
-    // Wait until `lower` is still open or send `k1` again.
-    sink.feed(keyed(1, "k1")).await.unwrap();
-    sink.feed(keyed(2, "k2")).await.unwrap();
+    // `lower` holds `k1` open under its own send id.
+    lower.feed(keyed(1, "k1")).await.unwrap();
+    // `sink` submits `k1` under a new send id, hitting the open key in `lower` as a duplicate.
+    sink.start_send_unpin(keyed(1, "k1")).unwrap();
 
-    // Now the underlying write of task 1 and task 2 fails.
+    // Now the underlying write of task 1 fails.
     store.set(|s| {
         s.shut = false;
         s.bad = Some(1);
@@ -1272,4 +1265,216 @@ async fn flushed_keeps_keys_still_in_lower_shared_buffer_in_doubt() {
         h0.flush().await.unwrap();
         assert_eq!(store.stored().iter().filter(|&&x| x == 7).count(), 1);
     }
+}
+
+/// When an error from a lower layer arrives during `feed` (`poll_ready`) or `flush`
+/// (`poll_flush`), tasks already stored before the failed write must keep their keys so
+/// retries do not store them a second time.
+#[tokio::test]
+async fn tasks_stored_before_failed_write_keep_keys_on_feed_and_flush() {
+    for via_flush in [false, true] {
+        for layers in [1, 2] {
+            let store = Store::default();
+            let mut other = shared!(store.clone());
+            let mut layer = other.clone().shared();
+            let mut sink = match layers {
+                1 => memory_sink(other.clone()),
+                _ => memory_sink(layer.clone()),
+            };
+            sink.feed(keyed(5, "five")).await.unwrap();
+            other.send(Task::new(11)).await.unwrap();
+            store.set(|state| state.bad = Some(1));
+            sink.feed(keyed(1, "one")).await.unwrap();
+            sink.feed(keyed(2, "two")).await.unwrap();
+            if layers == 1 {
+                other.send(Task::new(10)).await.unwrap();
+            } else {
+                layer.send(Task::new(10)).await.unwrap();
+            }
+            if via_flush {
+                assert!(sink.flush().await.is_err());
+            } else {
+                assert!(sink.feed(keyed(3, "three")).await.is_err());
+            }
+            store.set(|state| state.bad = None);
+            sink.feed(keyed(5, "five")).await.unwrap();
+            is_stored_once(&store, &mut sink, &[5, 11, 10]).await;
+        }
+    }
+}
+
+/// When a lower layer reports tasks as in doubt on `poll_flush` or `poll_ready`, the outer
+/// `MemorySink` must keep those keys in doubt instead of releasing them for duplicate retry.
+#[tokio::test]
+async fn tasks_in_doubt_below_stay_in_doubt_on_feed_and_flush() {
+    for via_flush in [false, true] {
+        let store = Store::default();
+        let mut lower = shared!(store.clone());
+        let mut upper = lower.clone().shared();
+        let mut sink = memory_sink(upper.clone());
+        store.set(|state| state.shut = true);
+        sink.feed(keyed(1, "one")).await.unwrap();
+        let mut write = lower.send(Task::new(10));
+        assert!(write.poll_unpin(&mut noop()).is_pending());
+        sink.feed(keyed(2, "two")).await.unwrap();
+        store.set(|state| state.shut = false);
+        write.await.unwrap();
+        store.set(|state| state.unready = true);
+        upper.send(Task::new(11)).await.unwrap();
+
+        if via_flush {
+            assert!(sink.flush().await.is_err());
+        } else {
+            assert!(sink.feed(Task::new(4)).await.is_err());
+        }
+
+        for (task, key) in [(1, "one"), (2, "two")] {
+            assert!(
+                sink.feed(keyed(task, key)).await.is_err(),
+                "via_flush={via_flush}: key {key} was wrongly released"
+            );
+        }
+        sink.flush().await.unwrap();
+        assert_eq!(store.stored(), [1, 10, 2, 11]);
+    }
+}
+
+/// When `MemorySink::poll_ready` encounters a lower `Shared` error that kept a later task
+/// in its buffer — whether directly from `Shared::poll_ready` or via `flush_for_room` —
+/// that kept key must never be released so a retry cannot store it a second time.
+#[tokio::test]
+async fn poll_ready_flush_for_room_error_preserves_kept_keys_in_doubt() {
+    // Case 1: `Shared::poll_ready` drains its full buffer and returns `Err` with `kept: [k7]`.
+    {
+        let store = Store::default();
+        let mut peer = shared!(store.clone());
+        let mut sink = memory_sink(peer.clone());
+        let mut waiter = sink.clone();
+
+        peer.start_send_unpin(Task::new(10)).unwrap();
+        store.set(|s| {
+            s.shut = true;
+            s.refused = Some(2);
+        });
+        sink.feed(keyed(2, "k2")).await.unwrap();
+        sink.feed(keyed(7, "k7")).await.unwrap();
+        for i in 100..1122 {
+            sink.feed(Task::new(i)).await.unwrap();
+        }
+        store.set(|s| s.shut = false);
+        assert!(sink.feed(keyed(3, "k3")).await.is_err());
+
+        // Another handle drains the leftover (storing `k7`).
+        store.set(|s| s.refused = None);
+        assert!(waiter.poll_ready_unpin(&mut noop()).is_ready());
+        drop(waiter);
+        assert!(store.stored().contains(&7));
+
+        // Retrying `k7` must either deduplicate as stored or report in-doubt — never store twice.
+        if sink.feed(keyed(7, "k7")).await.is_ok() {
+            sink.flush().await.unwrap();
+        }
+        assert_eq!(store.stored().iter().filter(|&&x| x == 7).count(), 1);
+    }
+
+    // Case 2: `MemorySink::poll_ready` itself runs `flush_for_room` when the inner sink's
+    // `poll_ready` stays pending, and `flush_for_room` fails while keeping `k7` in `Shared`.
+    {
+        struct PendingReady<S> {
+            inner: S,
+            hold_ready: Arc<AtomicBool>,
+        }
+        impl<S: Sink<Task<u32>, Error: ToString> + Unpin> Sink<Task<u32>> for PendingReady<S> {
+            type Error = MemoryStorageError;
+            fn poll_ready(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                if self.hold_ready.load(Ordering::Acquire) {
+                    return Poll::Pending;
+                }
+                self.inner.poll_ready_unpin(cx).map_err(|e| other(&e))
+            }
+            fn start_send(mut self: Pin<&mut Self>, task: Task<u32>) -> Result<(), Self::Error> {
+                self.inner.start_send_unpin(task).map_err(|e| other(&e))
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                self.inner.poll_flush_unpin(cx).map_err(|e| other(&e))
+            }
+            fn poll_close(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                self.inner.poll_close_unpin(cx).map_err(|e| other(&e))
+            }
+        }
+
+        let store = Store::default();
+        let mut peer = shared!(store.clone());
+        let hold_ready = Arc::new(AtomicBool::new(false));
+        let mut sink = memory_sink(PendingReady {
+            inner: peer.clone(),
+            hold_ready: hold_ready.clone(),
+        });
+        let mut waiter = sink.clone();
+
+        peer.start_send_unpin(Task::new(10)).unwrap();
+        store.set(|s| s.refused = Some(2));
+        sink.feed(keyed(2, "k2")).await.unwrap();
+        sink.feed(keyed(7, "k7")).await.unwrap();
+
+        // Force `MemorySink::poll_ready` into `flush_for_room`.
+        hold_ready.store(true, Ordering::Release);
+        assert!(sink.feed(keyed(3, "k3")).await.is_err());
+
+        hold_ready.store(false, Ordering::Release);
+        store.set(|s| s.refused = None);
+        assert!(waiter.poll_ready_unpin(&mut noop()).is_ready());
+        drop(waiter);
+        assert!(store.stored().contains(&7));
+
+        // `k7` must remain in doubt on `sink` so a retry does not store it twice.
+        assert!(sink.feed(keyed(7, "k7")).await.is_err());
+        assert_eq!(store.stored().iter().filter(|&&x| x == 7).count(), 1);
+    }
+}
+
+/// When an inner `MemorySink` settles a key as `InDoubt`, an outer `MemorySink` that had
+/// submitted a duplicate of that open key must mark its own key `InDoubt`, not `lost`.
+#[tokio::test]
+async fn duplicate_of_in_doubt_key_below_stays_in_doubt_in_outer_sink() {
+    let store = Store::default();
+    let mut inner = memory_sink(store.clone());
+    let mut outer = memory_sink(inner.clone());
+
+    inner.feed(keyed(1, "k1")).await.unwrap();
+    // `outer` submits a duplicate while `k1` is still `Open` in `inner` (without polling
+    // `inner` ready, which would flush `k1` first).
+    outer.start_send_unpin(keyed(1, "k1")).unwrap();
+
+    // `inner` refuses task 2 without saying whether task 1 was lost -> `k1` becomes `InDoubt`.
+    store.set(|s| s.refused = Some(2));
+    assert!(inner.feed(keyed(2, "k2")).await.is_err());
+    store.set(|s| s.refused = None);
+
+    // Flushing `inner` stores task 1.
+    inner.flush().await.unwrap();
+    assert_eq!(store.stored(), [1]);
+
+    // `outer` observes the duplicate failure when flushing.
+    assert!(outer.flush().await.is_err());
+
+    // Lock `outer` out of readiness (just call `start_send_unpin` while `outer` has no permit
+    // because `flush` dropped it): if `outer` marked `k1` as `InDoubt`, `reserve_key` fails
+    // immediately with the in-doubt error rather than `sink is not ready`.
+    let err = outer
+        .start_send_unpin(keyed(1, "k1"))
+        .expect_err("outer must reject k1 as in doubt");
+    assert!(
+        err.to_string().contains("not certain"),
+        "outer released k1 instead of keeping it in doubt: {err}"
+    );
 }
