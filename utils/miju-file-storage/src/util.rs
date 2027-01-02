@@ -145,7 +145,7 @@ pub(crate) fn to_value(prefix: Option<&str>, map: &BTreeMap<String, String>) -> 
 
     enum Node<'a> {
         Leaf(Value),
-        Branch(BTreeMap<&'a str, Node<'a>>),
+        Branch(BTreeMap<&'a str, Self>),
     }
 
     fn insert_node<'a>(node: &mut Node<'a>, parts: &[&'a str], value: Value) {

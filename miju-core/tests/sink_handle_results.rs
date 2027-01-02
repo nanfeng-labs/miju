@@ -5163,6 +5163,8 @@ async fn idle_pipe_worker_does_not_hammer_or_crash_on_producer_failed_full_desti
 
     producer.feed(Task::new(1)).await.unwrap();
     producer.flush().await.unwrap_err();
+    // Put producer in waiting.line before starting the concurrent idle worker poll.
+    assert!(producer.poll_ready_unpin(&mut noop()).is_pending());
     let before = store.0.lock().unwrap().writes;
 
     let worker_ctx = WorkerContext::new("worker");
@@ -5172,9 +5174,7 @@ async fn idle_pipe_worker_does_not_hammer_or_crash_on_producer_failed_full_desti
             let _ = worker.poll_ready(cx, &worker_ctx);
             match worker.poll_next(cx, &worker_ctx) {
                 Poll::Ready(Some(Err(e))) => Poll::Ready(Some(e)),
-                Poll::Ready(Some(Ok(_))) => Poll::Pending,
-                Poll::Ready(None) => Poll::Pending,
-                Poll::Pending => Poll::Pending,
+                Poll::Ready(Some(Ok(_)) | None) | Poll::Pending => Poll::Pending,
             }
         });
         tokio::select! {
@@ -5186,8 +5186,7 @@ async fn idle_pipe_worker_does_not_hammer_or_crash_on_producer_failed_full_desti
 
     assert!(
         run.is_err(),
-        "worker crashed or producer returned early: {:?}",
-        run
+        "worker crashed or producer returned early: {run:?}"
     );
     let after = store.0.lock().unwrap().writes;
     assert!(

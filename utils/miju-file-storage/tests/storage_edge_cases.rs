@@ -91,7 +91,10 @@ async fn backend_poll_ready_reports_poisoned_lock() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("poison.jsonl");
     let mut storage = FileStorage::<u32, ControlledAdapter>::new(&path).unwrap();
-    storage.push_task(TaskBuilder::new(1).build()).await.unwrap();
+    storage
+        .push_task(TaskBuilder::new(1).build())
+        .await
+        .unwrap();
 
     PANIC_ON_HEADER.with(|flag| flag.set(true));
     let panicked = catch_unwind(AssertUnwindSafe(|| {
@@ -118,9 +121,18 @@ async fn failed_flush_does_not_clear_own_staged_via_dropped_handle_cleanup() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("transient.jsonl");
     let mut storage = FileStorage::<u32, ControlledAdapter>::new(&path).unwrap();
-    storage.push_task(TaskBuilder::new(1).build()).await.unwrap();
-    storage.push_task(TaskBuilder::new(2).build()).await.unwrap();
-    storage.push_task(TaskBuilder::new(3).build()).await.unwrap();
+    storage
+        .push_task(TaskBuilder::new(1).build())
+        .await
+        .unwrap();
+    storage
+        .push_task(TaskBuilder::new(2).build())
+        .await
+        .unwrap();
+    storage
+        .push_task(TaskBuilder::new(3).build())
+        .await
+        .unwrap();
 
     let mut dropped = storage.clone();
 
