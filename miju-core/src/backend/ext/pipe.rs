@@ -825,7 +825,10 @@ impl Room {
             && !turns.has_failed(user)
             && (other.is_due() || turns.has_failed(other));
         self.note_flush(turns, result.is_ok(), swallowed_err);
-        let result = if user.is_due() || turns.has_failed(user) {
+        let result = if user.is_due()
+            || turns.has_failed(user)
+            || (result.is_ok() && !other.is_due() && turns.has_failed(other))
+        {
             turns.finish(user, result)
         } else if other.is_due() || turns.has_failed(other) {
             // The sink may have kept tasks of the other user, which got their error.
@@ -984,8 +987,10 @@ where
             // Without a task to send, the pipe leaves room to those who wait for it. It
             // may be polled first when there is some, and could only give it back.
             let source_waker = SourceWaker::of(source_waker, cx);
+            let pushed_failed = turns.has_failed(pushed);
             let has_none = !source_waker.may_have_task.load(Ordering::Acquire)
-                && idle_since.is_none_or(|since| since.elapsed() < LONGEST_WAIT_OF_WORKER);
+                && (pushed_failed
+                    || idle_since.is_none_or(|since| since.elapsed() < LONGEST_WAIT_OF_WORKER));
             let backend_woken = turns.wakers.take_backend_woken();
             // The source may have a task, but the pipe takes none for now.
             let is_unwritten = || unwritten.load(Ordering::Relaxed) >= *max_waiting;
@@ -994,17 +999,21 @@ where
                 full || is_unwritten()
             };
             let at_limit = !*source_done && is_at_limit();
-            let yields_to_others = has_none && turns.relay.others_in_line(piped);
+            let yields_to_others = has_none && (turns.relay.others_in_line(piped) || pushed_failed);
             let yields_to_backend =
                 has_none && backend_woken && !*source_done && !at_limit && !yields_to_others;
             let mut closing_active = turns.relay.is_sink_closing(piped);
             if let Some(timer) = closing_grace.as_mut() {
                 let relay = waker_ref(&turns.relay);
-                if timer
-                    .poll_unpin(&mut Context::from_waker(&relay))
-                    .is_ready()
-                {
-                    *closing_grace = None;
+                let timer_cx = &mut Context::from_waker(&relay);
+                if timer.poll_unpin(timer_cx).is_ready() {
+                    if piped.is_due() {
+                        timer.reset(PATIENCE);
+                        let _ = timer.poll_unpin(timer_cx);
+                        closing_active = true;
+                    } else {
+                        *closing_grace = None;
+                    }
                 } else {
                     closing_active = true;
                 }
@@ -1107,11 +1116,16 @@ where
                         trace!("poll_next: task sent to destination");
                     }
                     Poll::Ready(Some(Err(e))) => {
-                        if room.has_room
-                            && !piped.is_due()
-                            && flush_for_room(|| flush(into, into_cx)).0.is_ready()
-                        {
-                            room.has_room = false;
+                        if room.has_room {
+                            if piped.is_due() {
+                                note_earlier(Earlier::Unknown);
+                                if let Poll::Ready(flush_res) = flush(into, into_cx) {
+                                    room.has_room = false;
+                                    let _ = room.finish(turns, piped, pushed, flush_res);
+                                }
+                            } else if flush_for_room(|| flush(into, into_cx)).0.is_ready() {
+                                room.has_room = false;
+                            }
                         }
                         return Poll::Ready(Err(inner(e)));
                     }
@@ -1225,6 +1239,7 @@ where
             into,
             turns,
             piped,
+            pushed,
             room,
             closing_grace,
             ..
@@ -1237,30 +1252,30 @@ where
             // A producer may have completed the flush for the pipe.
             turns.collect::<PipeError>(piped)?;
             if !piped.is_due() {
-                if room.has_room {
-                    let (flushed, _) =
+                if room.has_room && !pushed.is_due() {
+                    let (flushed, gave_way) =
                         flush_for_room(|| TSink::poll_flush(Pin::new(&mut *into), cx));
                     let result = ready!(flushed);
                     room.has_room = false;
-                    return Poll::Ready(result.map_err(inner));
+                    room.gave_way = gave_way;
+                    return Poll::Ready(room.finish(turns, piped, pushed, result.map_err(inner)));
                 }
                 return Poll::Ready(Ok(()));
             }
             turns.wait_for_owner();
             trace!("poll_close: flushing tasks sent to destination");
             note_earlier(Earlier::Unknown);
-            let Poll::Ready(result) = TSink::poll_flush(Pin::new(&mut *into), cx) else {
-                let timer =
-                    closing_grace.get_or_insert_with(|| AssertUnwindSafe(Delay::new(PATIENCE)));
-                timer.reset(PATIENCE);
-                let relay = waker_ref(&turns.relay);
-                let _ = timer.poll_unpin(&mut Context::from_waker(&relay));
-                return Poll::Pending;
-            };
+            let result = ready!(TSink::poll_flush(Pin::new(&mut *into), cx));
             room.has_room = false;
             Poll::Ready(turns.finish(piped, result.map_err(inner)))
         });
-        let flush_result = ready!(flushed);
+        let Poll::Ready(flush_result) = flushed else {
+            let timer = closing_grace.get_or_insert_with(|| AssertUnwindSafe(Delay::new(PATIENCE)));
+            timer.reset(PATIENCE);
+            let relay = waker_ref(&turns.relay);
+            let _ = timer.poll_unpin(&mut Context::from_waker(&relay));
+            return Poll::Pending;
+        };
         if closing_grace.take().is_some() {
             turns.relay.wake_all();
         }

@@ -14,7 +14,7 @@ use std::{
     panic::{RefUnwindSafe, UnwindSafe},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
@@ -418,16 +418,66 @@ pub(super) struct NotingWaker {
     was_woken: AtomicBool,
     /// Separate latch so `Pipe` can detect backend wake-ups without disturbing `PausePolls`.
     backend_woken: AtomicBool,
-    /// Separate latch so `Turns::poll_room` can re-poll synchronous self-wakes in place.
-    pub(super) ready_woken: AtomicBool,
 }
 
 impl ArcWake for NotingWaker {
     fn wake_by_ref(arc_self: &Arc<Self>) {
         arc_self.was_woken.store(true, Ordering::Release);
         arc_self.backend_woken.store(true, Ordering::Release);
-        arc_self.ready_woken.store(true, Ordering::Release);
         ArcWake::wake_by_ref(&arc_self.relay);
+    }
+}
+
+const PROBE_DEFER: u8 = 0;
+const PROBE_WOKEN: u8 = 1;
+const PROBE_PASSTHROUGH: u8 = 2;
+
+struct ReadyProbeWaker {
+    inner: Waker,
+    state: AtomicU8,
+}
+
+impl ArcWake for ReadyProbeWaker {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        match arc_self.state.compare_exchange(
+            PROBE_DEFER,
+            PROBE_WOKEN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) | Err(PROBE_WOKEN) => {}
+            Err(_) => arc_self.inner.wake_by_ref(),
+        }
+    }
+}
+
+struct ReadyProbeGuard(Arc<ReadyProbeWaker>);
+
+impl ReadyProbeGuard {
+    fn new(inner: Waker) -> Self {
+        Self(Arc::new(ReadyProbeWaker {
+            inner,
+            state: AtomicU8::new(PROBE_DEFER),
+        }))
+    }
+
+    fn finish(self, consume_for_repoll: bool) -> bool {
+        let prev = self.0.state.swap(PROBE_PASSTHROUGH, Ordering::AcqRel);
+        if prev == PROBE_WOKEN {
+            if consume_for_repoll {
+                return true;
+            }
+            self.0.inner.wake_by_ref();
+        }
+        false
+    }
+}
+
+impl Drop for ReadyProbeGuard {
+    fn drop(&mut self) {
+        if self.0.state.swap(PROBE_PASSTHROUGH, Ordering::AcqRel) == PROBE_WOKEN {
+            self.0.inner.wake_by_ref();
+        }
     }
 }
 
@@ -458,7 +508,6 @@ impl Default for Wakers {
                 relay: Arc::clone(&relay),
                 was_woken: AtomicBool::new(false),
                 backend_woken: AtomicBool::new(false),
-                ready_woken: AtomicBool::new(false),
             })
         };
         Self {
@@ -1794,23 +1843,20 @@ impl Turns {
         let mut self_wakes = 0u8;
         loop {
             note_earlier(Earlier::Unknown);
-            let prev_notified = self.relay.notified.load(Ordering::Acquire);
-            let prev_event = self.relay.event.load(Ordering::Acquire);
-            self.wakers.sink.ready_woken.store(false, Ordering::Release);
-            let answer = sink.poll_ready_unpin(cx);
+            let (answer, repoll) = if self.relay.others_in_line(handle) {
+                let guard = ReadyProbeGuard::new(cx.waker().clone());
+                let probe_waker = waker_ref(&guard.0);
+                let mut probe_cx = Context::from_waker(&probe_waker);
+                let answer = sink.poll_ready_unpin(&mut probe_cx);
+                let can_repoll = answer.is_pending() && self_wakes < 4;
+                let repoll = guard.finish(can_repoll);
+                (answer, repoll)
+            } else {
+                (sink.poll_ready_unpin(cx), false)
+            };
             handle.asked_for_room();
             lock(&self.state).has_room = matches!(answer, Poll::Ready(Ok(())));
-            if answer.is_pending()
-                && self_wakes < 4
-                && self.relay.others_in_line(handle)
-                && self.wakers.sink.ready_woken.swap(false, Ordering::AcqRel)
-            {
-                if !prev_notified {
-                    self.relay.notified.swap(false, Ordering::AcqRel);
-                }
-                if !prev_event {
-                    self.relay.event.swap(false, Ordering::AcqRel);
-                }
+            if repoll {
                 self_wakes += 1;
                 continue;
             }
