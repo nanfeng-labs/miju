@@ -2,8 +2,15 @@
 
 ## [Unreleased]
 
-- fix: resolve remaining P2/P3 bugs in core, workflow, and file-storage ([#221](https://github.com/nanfeng-labs/miju/pull/221))
-- fix: resolve P1 sink/pipe bugs and complete Contained coverage ([#220](https://github.com/nanfeng-labs/miju/pull/220))
+## [0.4.1](https://github.com/nanfeng-labs/miju/releases/tag/v0.4.1)
+
+### Fixes
+
+- **Shared backends and memory sinks:** wait for sibling `poll_sink` locks on permitted `MemorySink` `start_send` instead of dropping tasks with a busy error; preserve stored and in-doubt idempotency keys on readiness and flush errors; expire failed-flush ownership once a later flush succeeds; reset thread-local error context before flush and close and guard `PollHolderGuard` thread ID cleanup; prevent producer starvation on multi-step readiness sinks under contention without clobbering concurrent backend or timer wakeups; keep nested `Shared` double-flush failures from mixing batches; report flush and close failures of tasks buffered before wrapping in `Shared` or `MemorySink`. ([#220](https://github.com/nanfeng-labs/miju/pull/220)) ([#221](https://github.com/nanfeng-labs/miju/pull/221))
+- **Pipes:** stop idle nested `Pipe`s from spinning on multi-step readiness destinations; preserve `Sink::poll_close` wakeups beside an idle worker; release reserved destination readiness on source errors and `Backend::poll_close` without stealing producer batches or errors; prevent `Shared<Pipe>` worker close starvation across fast, slow, and cancelled flushes; preserve retry backoff and error isolation when an idle worker polls beside a producer-failed full destination. ([#220](https://github.com/nanfeng-labs/miju/pull/220)) ([#221](https://github.com/nanfeng-labs/miju/pull/221))
+- **Destructor panic containment:** contain panics raised while dropping inner futures, `Monitor` state, and workflow broadcast panic payloads. ([#220](https://github.com/nanfeng-labs/miju/pull/220))
+- **Workflows:** propagate completable predecessors when assigning graph join task IDs and filter uncompletable joins during fan-out so mid-graph starts fail fast instead of stalling. ([#221](https://github.com/nanfeng-labs/miju/pull/221))
+- **File storage:** reject invalid UTF-8 CSV first lines instead of treating them as empty headers; report poisoned locks in `Backend::poll_ready` and update `FileStorageError::PoisonedLock` documentation; skip dropped-handle staged cleanup when `flush` fails; use a trie for dotted key insertion to avoid overflow and excessive allocation on large numeric keys. ([#221](https://github.com/nanfeng-labs/miju/pull/221))
 
 ## [0.4.0](https://github.com/nanfeng-labs/miju/releases/tag/v0.4.0)
 
