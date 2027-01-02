@@ -33,6 +33,7 @@ pub struct AfterStop<B, FutErr> {
     pub(super) backend: B,
     pub(super) f: FnHandler<B, FutErr>,
     state: HookState<FutErr>,
+    backend_closed: bool,
 }
 
 impl<B, FutErr> std::fmt::Debug for AfterStop<B, FutErr>
@@ -44,6 +45,7 @@ where
             .field("backend", &self.backend)
             .field("f", &"<function>")
             .field("state", &self.state)
+            .field("backend_closed", &self.backend_closed)
             .finish()
     }
 }
@@ -57,6 +59,7 @@ where
             backend: self.backend.clone(),
             f: self.f.clone(),
             state: HookState::Pending,
+            backend_closed: false,
         }
     }
 }
@@ -80,6 +83,7 @@ impl<B: Backend> AfterStop<B, B::Error> {
             backend,
             f: Arc::new(move |b: &mut B| BoxSyncFuture::new(f(b).boxed())),
             state: HookState::Pending,
+            backend_closed: false,
         }
     }
 }
@@ -112,10 +116,15 @@ where
         cx: &mut Context<'_>,
         worker: &WorkerContext,
     ) -> Poll<Result<(), Self::Error>> {
-        match self.backend.poll_close(cx, worker) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => return Poll::Pending,
+        if matches!(self.state, HookState::Done) {
+            return self.backend.poll_close(cx, worker);
+        }
+        if !self.backend_closed {
+            match self.backend.poll_close(cx, worker) {
+                Poll::Ready(Ok(())) => self.backend_closed = true,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
         }
         let backend = &mut self.backend;
         let f = &self.f;

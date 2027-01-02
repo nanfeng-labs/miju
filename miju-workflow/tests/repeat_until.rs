@@ -210,7 +210,7 @@ async fn decoding_and_handler_errors_do_not_schedule_another_iteration() {
 }
 
 #[tokio::test]
-async fn malformed_state_resets_the_service_but_fails_a_requested_extractor() {
+async fn malformed_state_is_rejected_by_the_service_and_extractor() {
     let backend = InMemoryWorkflow::<u32>::create();
     let mut reader = backend.clone();
     let flow = SteppedFlow::new("reset").repeat_until(async |_: u32| None::<u32>);
@@ -221,17 +221,12 @@ async fn malformed_state_resets_the_service_but_fails_a_requested_extractor() {
         .unwrap();
     let id = RandomId::generate();
     let task = TaskBuilder::new(b"7".to_vec())
-        .task_id(id.clone())
+        .task_id(id)
         .with_metadata(metadata.clone())
         .build();
-    assert!(matches!(
-        service.oneshot(task).await.unwrap(),
-        GoTo::Break(_)
-    ));
-    let repeated = next_task(&mut reader).await;
-    let state = RepeaterState::extract(repeated.metadata()).unwrap();
-    assert_eq!(state.iterations(), 1);
-    assert_eq!(state.previous_task_id(), Some(&id));
+    let error = service.oneshot(task).await.unwrap_err();
+    assert!(error.is::<miju_core::error::AbortError>());
+    assert_queue_empty(&mut reader);
 
     let flow = SteppedFlow::new("extract")
         .repeat_until(async |value: u32, _: Meta<RepeaterState>| Some(value));
@@ -240,10 +235,7 @@ async fn malformed_state_resets_the_service_but_fails_a_requested_extractor() {
         .with_metadata(metadata)
         .build();
     let error = service.oneshot(task).await.unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<RepeaterStateError>(),
-        Some(RepeaterStateError::ParseIterations(_))
-    ));
+    assert!(error.is::<miju_core::error::AbortError>());
     assert_queue_empty(&mut reader);
 }
 

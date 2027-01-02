@@ -148,7 +148,7 @@ impl<S> CircuitBreakerService<S> {
             }
             CircuitState::HalfOpen => {
                 if stats.half_open_calls < self.config.half_open_max_calls {
-                    stats.half_open_calls += 1;
+                    stats.half_open_calls = stats.half_open_calls.saturating_add(1);
                     true
                 } else if exhausted_since.get_or_insert_with(Instant::now).elapsed()
                     >= self.config.recovery_timeout
@@ -172,13 +172,13 @@ impl<S> CircuitBreakerService<S> {
             stats,
             exhausted_since,
         } = &mut *shared;
-        stats.success_count += 1;
+        stats.success_count = stats.success_count.saturating_add(1);
 
         if stats.state == CircuitState::Closed {
             stats.failure_count = 0;
         }
         if stats.state == CircuitState::HalfOpen {
-            let total_calls = stats.success_count + stats.failure_count;
+            let total_calls = stats.success_count.saturating_add(stats.failure_count);
             let success_rate = stats.success_count as f32 / total_calls as f32;
 
             if success_rate >= self.config.success_threshold {
@@ -202,7 +202,7 @@ impl<S> CircuitBreakerService<S> {
             exhausted_since,
         } = &mut *shared;
         *exhausted_since = None;
-        stats.failure_count += 1;
+        stats.failure_count = stats.failure_count.saturating_add(1);
         stats.last_failure_time = Some(Instant::now());
 
         match stats.state {
@@ -332,12 +332,12 @@ where
                             stats: s,
                             exhausted_since,
                         } = &mut *shared;
-                        s.success_count += 1;
+                        s.success_count = s.success_count.saturating_add(1);
                         if s.state == CircuitState::Closed {
                             s.failure_count = 0;
                         }
                         if s.state == CircuitState::HalfOpen {
-                            let total_calls = s.success_count + s.failure_count;
+                            let total_calls = s.success_count.saturating_add(s.failure_count);
                             let success_rate = s.success_count as f32 / total_calls as f32;
 
                             if success_rate >= success_threshold {
@@ -369,7 +369,7 @@ where
                             exhausted_since,
                         } = &mut *shared;
                         *exhausted_since = None;
-                        s.failure_count += 1;
+                        s.failure_count = s.failure_count.saturating_add(1);
                         s.last_failure_time = Some(Instant::now());
 
                         match s.state {

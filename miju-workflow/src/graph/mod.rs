@@ -305,7 +305,7 @@ where
         Ok(RootGraphService {
             start_nodes: find_edge_nodes(&graph, Direction::Incoming),
             end_nodes: find_edge_nodes(&graph, Direction::Outgoing),
-            graph,
+            graph: std::sync::Arc::new(graph),
             node_mapping: self
                 .node_mapping
                 .into_inner()
@@ -506,37 +506,88 @@ impl<Output, T: DepsCheck<Output>> DepsCheck<Vec<Output>> for Vec<T> {
     }
 }
 
-macro_rules! impl_deps_check {
-    ($( $len:literal => ( $( $in:ident $out:ident $idx:tt ),+ ) ),+ $(,)?) => {
-        $(
-            impl<'a, $( $in, )+ $( $out, )+ B> DepsCheck<( $( $out, )+ )>
-                for ( $( &NodeBuilder<'a, $in, $out, B>, )+ ) where B: Backend + WireFormatBackend
-            {
-                fn to_node_indices(&self) -> Vec<NodeIndex> {
-                    vec![ $( self.$idx.id ),+ ]
-                }
-            }
+/// A single typed node reference usable inside mixed dependency tuples.
+pub trait NodeDependency<Output> {
+    /// Returns the referenced node's index in the graph.
+    fn node_index(&self) -> NodeIndex;
+}
 
-            impl<$( $in, )+ $( $out, )+> DepsCheck<( $( $out, )+ )>
-                for ( $( &NodeHandle<$in, $out>, )+ )
+impl<Input, Output, B: Backend + WireFormatBackend> NodeDependency<Output>
+    for NodeBuilder<'_, Input, Output, B>
+{
+    fn node_index(&self) -> NodeIndex {
+        self.id
+    }
+}
+
+impl<Input, Output, B: Backend + WireFormatBackend> NodeDependency<Output>
+    for &NodeBuilder<'_, Input, Output, B>
+{
+    fn node_index(&self) -> NodeIndex {
+        self.id
+    }
+}
+
+impl<Input, Output> NodeDependency<Output> for NodeHandle<Input, Output> {
+    fn node_index(&self) -> NodeIndex {
+        self.id
+    }
+}
+
+impl<Input, Output> NodeDependency<Output> for &NodeHandle<Input, Output> {
+    fn node_index(&self) -> NodeIndex {
+        self.id
+    }
+}
+
+macro_rules! impl_single_deps_check {
+    ($in:ident $out:ident) => {
+        impl<'a, $in, $out, B> DepsCheck<($out,)> for (&NodeBuilder<'a, $in, $out, B>,)
+        where
+            B: Backend + WireFormatBackend,
+        {
+            fn to_node_indices(&self) -> Vec<NodeIndex> {
+                vec![self.0.id]
+            }
+        }
+
+        impl<$in, $out> DepsCheck<($out,)> for (&NodeHandle<$in, $out>,) {
+            fn to_node_indices(&self) -> Vec<NodeIndex> {
+                vec![self.0.id]
+            }
+        }
+    };
+}
+
+macro_rules! impl_mixed_deps_check {
+    ($( ( $( $dep:ident $out:ident $idx:tt ),+ ) ),+ $(,)?) => {
+        $(
+            impl<$( $dep, $out, )+> DepsCheck<( $( $out, )+ )> for ( $( $dep, )+ )
+            where
+                $( $dep: NodeDependency<$out>, )+
             {
                 fn to_node_indices(&self) -> Vec<NodeIndex> {
-                    vec![ $( self.$idx.id ),+ ]
+                    vec![ $( self.$idx.node_index() ),+ ]
                 }
             }
         )+
     };
 }
 
-impl_deps_check! {
-    1 => (Input1 Output1 0),
-    2 => (Input1 Output1 0, Input2 Output2 1),
-    3 => (Input1 Output1 0, Input2 Output2 1, Input3 Output3 2),
-    4 => (Input1 Output1 0, Input2 Output2 1, Input3 Output3 2, Input4 Output4 3),
-    5 => (Input1 Output1 0, Input2 Output2 1, Input3 Output3 2, Input4 Output4 3, Input5 Output5 4),
-    6 => (Input1 Output1 0, Input2 Output2 1, Input3 Output3 2, Input4 Output4 3, Input5 Output5 4, Input6 Output6 5),
-    7 => (Input1 Output1 0, Input2 Output2 1, Input3 Output3 2, Input4 Output4 3, Input5 Output5 4, Input6 Output6 5, Input7 Output7 6),
-    8 => (Input1 Output1 0, Input2 Output2 1, Input3 Output3 2, Input4 Output4 3, Input5 Output5 4, Input6 Output6 5, Input7 Output7 6, Input8 Output8 7),
+impl_single_deps_check!(Input1 Output1);
+
+impl_mixed_deps_check! {
+    (D1 O1 0, D2 O2 1),
+    (D1 O1 0, D2 O2 1, D3 O3 2),
+    (D1 O1 0, D2 O2 1, D3 O3 2, D4 O4 3),
+    (D1 O1 0, D2 O2 1, D3 O3 2, D4 O4 3, D5 O5 4),
+    (D1 O1 0, D2 O2 1, D3 O3 2, D4 O4 3, D5 O5 4, D6 O6 5),
+    (D1 O1 0, D2 O2 1, D3 O3 2, D4 O4 3, D5 O5 4, D6 O6 5, D7 O7 6),
+    (D1 O1 0, D2 O2 1, D3 O3 2, D4 O4 3, D5 O5 4, D6 O6 5, D7 O7 6, D8 O8 7),
+    (D1 O1 0, D2 O2 1, D3 O3 2, D4 O4 3, D5 O5 4, D6 O6 5, D7 O7 6, D8 O8 7, D9 O9 8),
+    (D1 O1 0, D2 O2 1, D3 O3 2, D4 O4 3, D5 O5 4, D6 O6 5, D7 O7 6, D8 O8 7, D9 O9 8, D10 O10 9),
+    (D1 O1 0, D2 O2 1, D3 O3 2, D4 O4 3, D5 O5 4, D6 O6 5, D7 O7 6, D8 O8 7, D9 O9 8, D10 O10 9, D11 O11 10),
+    (D1 O1 0, D2 O2 1, D3 O3 2, D4 O4 3, D5 O5 4, D6 O6 5, D7 O7 6, D8 O8 7, D9 O9 8, D10 O10 9, D11 O11 10, D12 O12 11),
 }
 
 /// Input for graph nodes.

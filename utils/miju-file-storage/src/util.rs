@@ -19,6 +19,10 @@ pub struct RawTask {
     /// The attempts made when the result was stored, or 0 if they are unknown.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(super) attempt: usize,
+    /// Marks a typed [`TaskId`] variant (`Uuid` or `Ulid`) so JSON reopening
+    /// restores the original variant instead of `TaskId::String`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) typed_task_id: bool,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // The signature that serde calls.

@@ -317,8 +317,13 @@ where
     }
 
     fn call(&mut self, request: Task<B::Compact>) -> Self::Future {
-        let filter_state: FilterState =
-            Metadata::extract(request.metadata()).unwrap_or(FilterState::Init);
+        let filter_state: FilterState = match Metadata::extract(request.metadata()) {
+            Ok(state) => state,
+            Err(FilterStateError::MissingKey) => FilterState::Init,
+            Err(err) => {
+                return async move { Err(miju_core::error::AbortError::new(err).into()) }.boxed();
+            }
+        };
         let mut ctx = request.data().get::<StepContext<B>>().cloned().unwrap();
         let codec = ctx.backend.codec().clone();
         match filter_state {
@@ -501,7 +506,8 @@ impl<Start, C, L, I: IntoIterator<Item = C>, B: Backend> SteppedFlow<Start, I, B
     /// discarded element. A kept value that serializes to null, such as `Some(())`
     /// or `Some(None)`, is recorded as [`GoTo::Next`] with null instead.
     ///
-    /// Missing or invalid filter-state metadata starts a new collection. An
+    /// Missing filter-state metadata starts a new collection; malformed filter-state
+    /// metadata is rejected with an abort error. An
     /// invalid element payload returns a decoding error. Result-stream errors,
     /// child-result errors, and malformed collected values propagate. Other
     /// collected transitions are currently skipped.

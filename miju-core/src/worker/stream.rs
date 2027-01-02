@@ -98,7 +98,7 @@ where
                         return Poll::Ready(Some(event));
                     }
                     Poll::Ready(None) => {
-                        if !this.handle.inner.is_shutting_down() {
+                        if !this.handle.inner.is_stopped() && !this.handle.inner.is_terminated() {
                             this.handle.inner.stop()?;
                         }
                         *this.phase = WorkerPhase::ShuttingDown;

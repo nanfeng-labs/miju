@@ -1041,7 +1041,10 @@ where
                 }
                 result
             };
-            ready!(turns.poll_turn(piped, purpose, turn_flush, into_cx))?;
+            let has_turn = ready!(turns.poll_turn(piped, purpose, turn_flush, into_cx))?;
+            if !has_turn && sends_none {
+                return Poll::Ready(Ok(()));
+            }
             if (yields_to_backend || yields_to_close)
                 && !piped.is_due()
                 && !turns.has_failed(piped)
@@ -1121,7 +1124,17 @@ where
                                 note_earlier(Earlier::Unknown);
                                 if let Poll::Ready(flush_res) = flush(into, into_cx) {
                                     room.has_room = false;
-                                    let _ = room.finish(turns, piped, pushed, flush_res);
+                                    match flush_res {
+                                        Ok(()) => {
+                                            let _ = room.finish(turns, piped, pushed, Ok(()));
+                                        }
+                                        Err(flush_err) => {
+                                            room.flushing = None;
+                                            room.note_flush(turns, false, false);
+                                            turns.defer_flush_error(piped, flush_err);
+                                            turns.wake(pushed);
+                                        }
+                                    }
                                 }
                             } else if flush_for_room(|| flush(into, into_cx)).0.is_ready() {
                                 room.has_room = false;
@@ -1251,7 +1264,7 @@ where
         let flushed = turns.poll(piped, Operation::SinkClose, cx, |piped, cx| {
             // A producer may have completed the flush for the pipe.
             turns.collect::<PipeError>(piped)?;
-            if !piped.is_due() {
+            if !piped.is_due() && !turns.has_failed(piped) {
                 if room.has_room && !pushed.is_due() {
                     let (flushed, gave_way) =
                         flush_for_room(|| TSink::poll_flush(Pin::new(&mut *into), cx));

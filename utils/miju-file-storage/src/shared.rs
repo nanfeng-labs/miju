@@ -139,34 +139,51 @@ impl<Args: Send + Serialize + for<'de> Deserialize<'de> + Unpin + 'static + Clon
 /// Converts every storage error. `SinkMapErr` consumes its mapper on the first
 /// error and panics on the next, which concurrent writers reach through
 /// `WouldBlockLock`.
-struct StorageSink(JsonStorage<Value>);
+struct TypedStorageSink<Args> {
+    inner: JsonStorage<Value>,
+    route: &'static str,
+    _marker: std::marker::PhantomData<fn(Args)>,
+}
 
-impl StorageSink {
+impl<Args> TypedStorageSink<Args> {
     fn convert(error: FileStorageError<JsonAdapter>) -> MemoryStorageError {
         MemoryStorageError::Other(error.into())
     }
 }
 
-impl Sink<Task<Value>> for StorageSink {
+impl<Args: Serialize + Unpin> Sink<Task<Args>> for TypedStorageSink<Args> {
     type Error = MemoryStorageError;
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.get_mut().0.poll_ready_unpin(cx).map_err(Self::convert)
+        self.get_mut()
+            .inner
+            .poll_ready_unpin(cx)
+            .map_err(Self::convert)
     }
 
-    fn start_send(self: Pin<&mut Self>, item: Task<Value>) -> Result<(), Self::Error> {
+    fn start_send(self: Pin<&mut Self>, mut item: Task<Args>) -> Result<(), Self::Error> {
+        let Ok(()) = item.inject_metadata(&Route(self.route));
+        let mapped = item.try_map_args(|s| {
+            serde_json::to_value(s).map_err(|e| MemoryStorageError::Other(e.into()))
+        })?;
         self.get_mut()
-            .0
-            .start_send_unpin(item)
+            .inner
+            .start_send_unpin(mapped)
             .map_err(Self::convert)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.get_mut().0.poll_flush_unpin(cx).map_err(Self::convert)
+        self.get_mut()
+            .inner
+            .poll_flush_unpin(cx)
+            .map_err(Self::convert)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.get_mut().0.poll_close_unpin(cx).map_err(Self::convert)
+        self.get_mut()
+            .inner
+            .poll_close_unpin(cx)
+            .map_err(Self::convert)
     }
 }
 
@@ -182,37 +199,36 @@ impl SharedJsonStore {
 
         let route = std::any::type_name::<Args>();
 
-        // Create a wrapped sender that will insert into the in-memory store
-        let wrapped_sender = {
-            let sender = sender.clone();
-
-            StorageSink(sender).with_flat_map(move |mut task: Task<Args>| {
-                let Ok(()) = task.inject_metadata(&Route(route));
-                let res = task.try_map_args(|s| {
-                    serde_json::to_value(s).map_err(|e| MemoryStorageError::Other(e.into()))
-                });
-
-                futures_util::stream::iter(vec![res])
-            })
+        // Create a wrapped sender that inserts synchronously so transient lock
+        // errors never consume and drop an already-accepted item.
+        let wrapped_sender = TypedStorageSink {
+            inner: sender.clone(),
+            route,
+            _marker: std::marker::PhantomData,
         };
 
         // Create a stream that filters by type T
         let filtered_stream = {
             let mut sender = sender;
-            futures_util::stream::poll_fn(move |cx| sender.poll_next_inner(cx, true))
-                .map(|s| s.unwrap())
-                .filter_map(move |(_, mut job)| async move {
-                    if job.ctx.remove(Route::KEY).as_deref() == Some(route) {
-                        let args = Args::deserialize(&job.args).ok()?;
-                        let task = TaskBuilder::new(args)
-                            .with_metadata(job.ctx)
-                            .task_id(job.task_id)
-                            .build();
-                        Some(task)
-                    } else {
-                        None
+            futures_util::stream::poll_fn(move |cx| match sender.poll_next_inner(cx, true) {
+                Poll::Ready(Some(Ok(entry))) => Poll::Ready(Some(entry)),
+                Poll::Ready(Some(Err(_)) | None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            })
+            .filter_map(move |(_, mut job)| async move {
+                if job.ctx.remove(Route::KEY).as_deref() == Some(route) {
+                    let args = Args::deserialize(&job.args).ok()?;
+                    let mut builder = TaskBuilder::new(args)
+                        .with_metadata(job.ctx)
+                        .task_id(job.task_id);
+                    if let Some(key) = job.idempotency_key {
+                        builder = builder.idempotency_key(key);
                     }
-                })
+                    Some(builder.build())
+                } else {
+                    None
+                }
+            })
         };
 
         // Combine the sender and receiver

@@ -66,7 +66,7 @@ mod stream;
 
     ResumeById => not_supported("Resume a task by its ID"),
     ResumeAbandoned => not_supported("Resume abandoned tasks"),
-    Vacuum => not_supported("Vacuum the task storage"),
+    Vacuum => supported("Removes terminal results from the in-memory result store", false),
 
     WaitForCompletion => supported("Wait for stored task results", true),
 
@@ -237,6 +237,30 @@ where
                     })
                 })
                 .collect()
+        }
+    }
+}
+
+impl<Args: Send + Sync + 'static> miju_core::backend::Vacuum for InMemoryWorkflow<Args> {
+    async fn vacuum(&mut self) -> Result<usize, Self::Error> {
+        use miju_core::task::status::Status;
+        let mut removed = 0usize;
+        self.store.results.retain(|_, value| {
+            if matches!(value.status, Status::Done | Status::Failed | Status::Killed) {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        Ok(removed)
+    }
+
+    async fn vacuum_before(&mut self, duration: std::time::Duration) -> Result<usize, Self::Error> {
+        if duration.is_zero() {
+            self.vacuum().await
+        } else {
+            Ok(0)
         }
     }
 }

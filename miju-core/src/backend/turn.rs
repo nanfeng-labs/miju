@@ -1766,8 +1766,12 @@ impl Turns {
                             _ => 0,
                         };
                         if prev_kept.is_some_and(|prev| cur_kept >= prev) {
-                            note_earlier(lost);
                             self.relay.leave_line(handle);
+                            if purpose == Purpose::Assist && !handle.due && handle.failed.is_none()
+                            {
+                                return Poll::Ready(Ok(false));
+                            }
+                            note_earlier(lost);
                             return Poll::Ready(result.map(|()| false));
                         }
                         prev_kept = Some(cur_kept);
@@ -1775,6 +1779,21 @@ impl Turns {
                 }
             }
         }
+    }
+
+    /// Records a synchronous cleanup flush failure for `handle` without
+    /// consuming its pending turn, so the next poll or close reports it.
+    pub(super) fn defer_flush_error<E>(&self, handle: &mut Handle, error: E)
+    where
+        E: Into<Box<dyn Error + Send + Sync>>,
+    {
+        let mut state = lock(&self.state);
+        let lost = state.flushed(true);
+        let epoch = state.flush_epoch;
+        state.settle(handle.id, Err((error.into(), lost, Some(epoch))));
+        drop(state);
+        self.release();
+        self.relay.leave_line(handle);
     }
 
     /// Puts `handle` in the line for the sink or for room in it.

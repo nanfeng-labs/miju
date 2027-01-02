@@ -537,7 +537,11 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
                         position
                     };
                     guard.seek(SeekFrom::Start(position))?;
-                    guard.write_all(bytes)?;
+                    if let Err(err) = guard.write_all(bytes) {
+                        // Roll back partial trailing bytes so reopening stays valid.
+                        let _ = guard.set_len(position);
+                        return Err(FileStorageError::Io(err));
+                    }
                 }
             }
             guard.flush().map_err(FileStorageError::Io)?;
@@ -593,6 +597,17 @@ impl<A: Adapter, Args> FileStorage<Args, A> {
             let mut entry = adapter
                 .to_entry(line)
                 .map_err(FileStorageError::AdapterError)?;
+            if entry.typed_task_id {
+                let text = entry.task_id.to_string();
+                let parsed =
+                    TaskId::from_str(&text).map_err(|e| FileStorageError::Parse(e.to_string()))?;
+                if matches!(parsed, TaskId::Int(_) | TaskId::String(_)) {
+                    return Err(FileStorageError::Parse(format!(
+                        "unsupported typed task ID: {text}"
+                    )));
+                }
+                entry.task_id = parsed;
+            }
             if entry.null_result && entry.result.is_none() {
                 entry.result = Some(Value::Null);
             }
@@ -700,14 +715,17 @@ where
             if !has_line_id {
                 job.ctx.insert("line_id", line_id.to_string()).unwrap();
             }
-            let task = TaskBuilder::new(job.args)
+            let mut builder = TaskBuilder::new(job.args)
                 .with_metadata(job.ctx)
                 .task_id(job.task_id);
+            if let Some(key) = job.idempotency_key {
+                builder = builder.idempotency_key(key);
+            }
             return Poll::Ready(Some(Ok(if has_line_id {
                 // Keep the application field separate from the acknowledgement address.
-                task.data(FileLineId(line_id)).build()
+                builder.data(FileLineId(line_id)).build()
             } else {
-                task.build()
+                builder.build()
             })));
         }
     }
@@ -781,6 +799,12 @@ enum CsvTaskId {
     Int(u64),
     String(String),
     Typed(String),
+    /// Wraps an encoded task ID with its idempotency key so CSV column counts
+    /// stay fixed whether or not a task carries a key.
+    Keyed {
+        id: Box<Self>,
+        idempotency_key: String,
+    },
 }
 
 impl CsvAdapter {
@@ -824,34 +848,60 @@ impl CsvAdapter {
         Ok((result, attempt))
     }
 
-    fn encode_id(id: &TaskId) -> io::Result<String> {
-        let stored = match id {
+    fn encode_id(id: &TaskId, idempotency_key: Option<&str>) -> io::Result<String> {
+        let base = match id {
             TaskId::Int(value) => CsvTaskId::Int(*value),
             TaskId::String(value) => CsvTaskId::String(value.clone()),
             _ => CsvTaskId::Typed(id.to_string()),
         };
+        let stored = match idempotency_key {
+            Some(key) => CsvTaskId::Keyed {
+                id: Box::new(base),
+                idempotency_key: key.to_owned(),
+            },
+            None => base,
+        };
         Self::encode_cell(&stored)
     }
 
-    fn decode_id(encoded: &str) -> io::Result<TaskId> {
-        let stored = Self::decode_cell::<CsvTaskId>(encoded, "invalid CSV task ID")
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        match stored {
-            CsvTaskId::Int(value) => Ok(TaskId::from_int(value)),
-            CsvTaskId::String(value) => Ok(TaskId::from_string(value)),
-            CsvTaskId::Typed(value) => {
-                let id = value
-                    .parse()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                if matches!(id, TaskId::Int(_) | TaskId::String(_)) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unsupported typed CSV task ID",
-                    ));
+    fn decode_id(encoded: &str) -> io::Result<(TaskId, Option<String>)> {
+        fn decode_base(
+            stored: CsvTaskId,
+            allow_keyed: bool,
+        ) -> io::Result<(TaskId, Option<String>)> {
+            match stored {
+                CsvTaskId::Int(value) => Ok((TaskId::from_int(value), None)),
+                CsvTaskId::String(value) => Ok((TaskId::from_string(value), None)),
+                CsvTaskId::Typed(value) => {
+                    let id = value
+                        .parse()
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    if matches!(id, TaskId::Int(_) | TaskId::String(_)) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unsupported typed CSV task ID",
+                        ));
+                    }
+                    Ok((id, None))
                 }
-                Ok(id)
+                CsvTaskId::Keyed {
+                    id,
+                    idempotency_key,
+                } => {
+                    if !allow_keyed {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "nested keyed CSV task ID is not allowed",
+                        ));
+                    }
+                    let (task_id, _) = decode_base(*id, false)?;
+                    Ok((task_id, Some(idempotency_key)))
+                }
             }
         }
+        let stored = Self::decode_cell::<CsvTaskId>(encoded, "invalid CSV task ID")
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        decode_base(stored, true)
     }
 
     fn versioned_id<'a>(columns: impl Iterator<Item = &'a str>) -> io::Result<bool> {
@@ -884,9 +934,20 @@ impl CsvAdapter {
     ) -> io::Result<BTreeMap<String, String>> {
         let mut line = line.clone();
         let versioned = Self::versioned_id(columns.iter().map(String::as_str))?;
+        let has_key_column = columns.iter().any(|c| c == "idempotency_key");
         if !versioned {
             if let Some(encoded) = line.remove("task_id_v1") {
-                line.insert("task_id".to_owned(), Self::decode_id(&encoded)?.to_string());
+                let (id, key) = Self::decode_id(&encoded)?;
+                line.insert("task_id".to_owned(), id.to_string());
+                if has_key_column {
+                    line.insert("idempotency_key".to_owned(), key.unwrap_or_default());
+                }
+            }
+        } else if has_key_column {
+            if let Some(encoded) = line.remove("task_id_v1") {
+                let (id, key) = Self::decode_id(&encoded)?;
+                line.insert("task_id_v1".to_owned(), Self::encode_id(&id, None)?);
+                line.insert("idempotency_key".to_owned(), key.unwrap_or_default());
             }
         }
         if Self::versioned_id(line.keys().map(String::as_str))? != versioned {
@@ -929,17 +990,29 @@ impl Adapter for CsvAdapter {
         };
         Self::versioned_id(line.keys().map(String::as_str))?;
 
-        if header.is_none() {
+        let mut values = Vec::new();
+        if let Some(columns) = header.as_ref() {
+            if line.len() != columns.len()
+                || !columns.iter().all(|column| line.contains_key(column))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "CSV row columns do not match header",
+                ));
+            }
+            for column in columns {
+                values.push(line[column].as_str());
+            }
+        } else {
             let cols: Vec<String> = line.keys().cloned().collect();
             out.extend_from_slice(format!("{}\n", cols.join(",")).as_bytes());
+            for column in &cols {
+                values.push(line[column].as_str());
+            }
             *header = Some(cols);
         }
 
-        let row = line
-            .values()
-            .map(|v| v.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
+        let row = values.join(",");
 
         out.extend_from_slice(format!("{row}\n").as_bytes());
 
@@ -964,8 +1037,15 @@ impl Adapter for CsvAdapter {
         })?;
 
         Self::versioned_id(cols.iter().map(String::as_str))?;
-        let map = row
-            .split(',')
+        let parts: Vec<&str> = row.split(',').collect();
+        if parts.len() != cols.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CSV row column count does not match header",
+            ));
+        }
+        let map = parts
+            .into_iter()
             .zip(cols.iter())
             .map(|(value, key)| (key.clone(), value.to_owned()))
             .collect::<BTreeMap<_, _>>();
@@ -998,7 +1078,7 @@ impl Adapter for CsvAdapter {
             (result, 0)
         };
 
-        let idempotency_key = line.get("idempotency_key").cloned();
+        let mut idempotency_key = line.get("idempotency_key").cloned();
 
         let versioned_id = Self::versioned_id(line.keys().map(String::as_str))?;
         let header = self
@@ -1015,9 +1095,13 @@ impl Adapter for CsvAdapter {
         }
         drop(header);
         let task_id = if versioned_id {
-            Self::decode_id(line.get("task_id_v1").ok_or_else(|| {
+            let (id, encoded_key) = Self::decode_id(line.get("task_id_v1").ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "missing CSV task ID")
-            })?)?
+            })?)?;
+            if idempotency_key.is_none() {
+                idempotency_key = encoded_key;
+            }
+            id
         } else {
             line.get("task_id")
                 .and_then(|s| FromStr::from_str(s).ok())
@@ -1030,6 +1114,7 @@ impl Adapter for CsvAdapter {
             .collect::<HashMap<String, String>>();
 
         let ctx = MetadataStore::from_map(ctx);
+        let typed_task_id = !matches!(task_id, TaskId::Int(_) | TaskId::String(_));
 
         Ok(RawTask {
             task_id,
@@ -1039,13 +1124,17 @@ impl Adapter for CsvAdapter {
             result,
             idempotency_key,
             attempt,
+            typed_task_id,
         })
     }
 
     fn from_entry(entry: &RawTask) -> Result<Self::Line, Self::Error> {
         let mut line = BTreeMap::new();
 
-        line.insert("task_id_v1".to_owned(), Self::encode_id(&entry.task_id)?);
+        line.insert(
+            "task_id_v1".to_owned(),
+            Self::encode_id(&entry.task_id, entry.idempotency_key.as_deref())?,
+        );
 
         let args = util::from_value(Some("args"), &entry.args);
 
@@ -1053,10 +1142,6 @@ impl Adapter for CsvAdapter {
 
         let result = Self::encode_result(entry.result.as_ref(), entry.attempt)?;
         line.insert("result_v1".to_owned(), result);
-
-        if let Some(idempotency_key) = &entry.idempotency_key {
-            line.insert("idempotency_key".to_owned(), idempotency_key.clone());
-        }
 
         for (k, value) in entry.ctx.iter() {
             line.insert(format!("ctx.{k}"), value.clone());
@@ -1121,7 +1206,7 @@ where
             } else {
                 ctx.metadata()
                     .get("line_id")
-                    .unwrap()
+                    .ok_or_else(|| FileStorageError::Parse("missing line_id metadata".to_owned()))?
                     .parse()
                     .map_err(|e: ParseIntError| FileStorageError::Parse(e.to_string()))?
             };
@@ -1227,15 +1312,27 @@ where
         task_ids: impl IntoIterator<Item = TaskId> + Send,
     ) -> Result<Vec<TaskResult<O>>, Self::Error> {
         let task_ids: HashSet<_> = task_ids.into_iter().collect();
+        let entries = match self.entries.try_read() {
+            Ok(entries) => entries,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(FileStorageError::WouldBlockLock);
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(FileStorageError::PoisonedLock);
+            }
+        };
         let mut results = Vec::new();
         for task_id in task_ids {
-            if let Some(value) = self
-                .entries
-                .try_read()
-                .map_err(|_| FileStorageError::WouldBlockLock)?
+            let matching = entries
                 .iter()
-                .find(|s| s.task_id == task_id)
-            {
+                .filter(|s| s.task_id == task_id)
+                .collect::<Vec<_>>();
+            let selected = matching
+                .iter()
+                .copied()
+                .find(|s| s.result.is_some())
+                .or_else(|| matching.first().copied());
+            if let Some(value) = selected {
                 let attempt = value.attempt;
                 if value.result.is_none() {
                     results.push(TaskResult {
@@ -1908,6 +2005,7 @@ mod tests {
     fn json_adapter_loads_records_and_reports_invalid_input() {
         let entry = RawTask {
             task_id: TaskId::from_string(RandomId::default()),
+            typed_task_id: false,
             args: serde_json::json!({"text": "comma, newline\n"}),
             ctx: MetadataStore::default(),
             result: None,

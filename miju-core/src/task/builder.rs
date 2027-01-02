@@ -93,6 +93,15 @@ impl<Args> TaskBuilder<Args> {
         self
     }
 
+    /// Try to insert a value into the task's metadata without panicking on duplicates
+    pub fn try_metadata<M>(mut self, value: &M) -> Result<Self, M::Error>
+    where
+        M: Metadata,
+    {
+        value.inject(&mut self.ctx.metadata)?;
+        Ok(self)
+    }
+
     /// Set the task ID
     pub fn task_id(mut self, task_id: TaskId) -> Self {
         self.ctx.task_id = Some(task_id);

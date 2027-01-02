@@ -137,19 +137,10 @@ where
     }
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        match &mut this.state {
-            HookState::Done => this.backend.poll_ready_unpin(cx),
-            HookState::Running(fut) => {
-                ready!(fut.poll_unpin(cx))?;
-                this.state = HookState::Done;
-                this.backend.poll_ready_unpin(cx)
-            }
-            HookState::Pending => {
-                let f = &mut this.f;
-                ready!(this.state.poll_hook(cx, || f(&mut this.backend)))?;
-                this.backend.poll_ready_unpin(cx)
-            }
-        }
+        let backend = &mut this.backend;
+        let f = &mut this.f;
+        ready!(this.state.poll_hook(cx, || f(backend)))?;
+        this.backend.poll_ready_unpin(cx)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.get_mut().backend.poll_flush_unpin(cx)

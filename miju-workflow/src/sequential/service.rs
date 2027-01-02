@@ -111,8 +111,11 @@ where
             self.not_ready.is_empty(),
             "Workflow must wait for all services to be ready. Did you forget to call poll_ready()?"
         );
-        let meta = WorkflowContext::extract(req.metadata()).unwrap_or_default();
-        let idx = meta.step_index;
+        let idx = match WorkflowContext::extract(req.metadata()) {
+            Ok(meta) => meta.step_index,
+            Err(crate::sequential::context::WorkflowContextError::MissingKey) => 0,
+            Err(err) => return async move { Err(AbortError::new(err).into()) }.boxed(),
+        };
 
         let has_next = idx
             .checked_add(1)

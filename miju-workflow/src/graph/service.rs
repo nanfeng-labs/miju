@@ -41,6 +41,7 @@ use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Display};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 use tower::{Service, ServiceExt};
@@ -93,7 +94,7 @@ pub struct RootGraphService<B>
 where
     B: Backend + WireFormatBackend,
 {
-    pub(super) graph: DiGraph<NodeService<B::Compact>, ()>,
+    pub(super) graph: Arc<DiGraph<NodeService<B::Compact>, ()>>,
     pub(super) node_mapping: HashMap<String, NodeIndex>,
     pub(super) topological_order: Vec<NodeIndex>,
     pub(super) start_nodes: Vec<NodeIndex>,
@@ -125,13 +126,12 @@ where
     /// copies. Direct adapter calls need the backend codec in task data, as
     /// described by [`GraphNodeService`](crate::graph::node::GraphNodeService).
     pub fn get_node_by_name_mut(&mut self, name: &str) -> Option<&mut NodeService<B::Compact>> {
-        self.node_mapping
-            .get(name)
-            .and_then(|&idx| self.graph.node_weight_mut(idx))
+        let index = *self.node_mapping.get(name)?;
+        Arc::make_mut(&mut self.graph).node_weight_mut(index)
     }
 
     async fn handle_task(
-        graph: &mut DiGraph<NodeService<B::Compact>, ()>,
+        graph: &DiGraph<NodeService<B::Compact>, ()>,
         task: Task<B::Compact>,
     ) -> Result<(B::Compact, Value), GraphFlowError>
     where
@@ -142,9 +142,10 @@ where
             .await
             .map_err(|e| GraphFlowError::Metadata(e.into()))?
             .0;
-        // Get the service for this node
-        let service = graph
-            .node_weight_mut(context.current_node)
+        // Clone only the target node service instead of the entire graph.
+        let mut service = graph
+            .node_weight(context.current_node)
+            .cloned()
             .ok_or_else(|| GraphFlowError::MissingService(context.current_node))?;
 
         let result = service
@@ -158,7 +159,7 @@ where
     }
 
     async fn handle_fan_in(
-        graph: &mut DiGraph<NodeService<B::Compact>, ()>,
+        graph: &DiGraph<NodeService<B::Compact>, ()>,
         task: Task<Vec<Value>>,
     ) -> Result<(B::Compact, Value), GraphFlowError>
     where
@@ -169,9 +170,9 @@ where
             .await
             .map_err(|e| GraphFlowError::Metadata(e.into()))?
             .0;
-        // Get the service for this node
-        let service = graph
-            .node_weight_mut(context.current_node)
+        let mut service = graph
+            .node_weight(context.current_node)
+            .cloned()
             .ok_or_else(|| GraphFlowError::MissingService(context.current_node))?;
 
         let result = service
@@ -427,8 +428,7 @@ where
             if self.not_ready.is_empty() {
                 return Poll::Ready(Ok(()));
             } else {
-                if self
-                    .graph
+                if Arc::make_mut(&mut self.graph)
                     .node_weight_mut(self.not_ready[0])
                     .ok_or(GraphFlowError::MissingService(self.not_ready[0]))?
                     .poll_ready(cx)
@@ -449,7 +449,7 @@ where
         let codec = backend.codec().clone();
         let start_nodes = self.start_nodes.clone();
         let end_nodes = self.end_nodes.clone();
-        let mut graph = self.graph.clone();
+        let graph = Arc::clone(&self.graph);
         let mut backend = self.backend.clone();
 
         req.inject_data(codec); // Inject codec
@@ -487,7 +487,7 @@ where
                             node = ?context.current_node,
                             "Found a single entry node"
                         );
-                        let response = Self::handle_task(&mut graph, req).await?;
+                        let response = Self::handle_task(&graph, req).await?;
                         #[cfg(feature = "tracing")]
                         tracing::trace!(
                             node = ?context.current_node,
@@ -502,7 +502,7 @@ where
                             node = ?context.current_node,
                             "Entry node with multiple start node"
                         );
-                        let response = Self::handle_task(&mut graph, req).await?;
+                        let response = Self::handle_task(&graph, req).await?;
                         #[cfg(feature = "tracing")]
                         tracing::trace!(
                             node = ?context.current_node,
@@ -517,7 +517,7 @@ where
                             node = ?context.current_node,
                             "Single incoming node"
                         );
-                        let response = Self::handle_task(&mut graph, req).await?;
+                        let response = Self::handle_task(&graph, req).await?;
                         #[cfg(feature = "tracing")]
                         tracing::trace!(
                             node = ?context.current_node,
@@ -566,6 +566,7 @@ where
                         })
                         .await?;
 
+                        check_not_failed(&results)?;
                         if results.iter().all(|s| matches!(s.status, Status::Done)) {
                             let sorted_results = {
                                 // Match the order of incoming_nodes by matching NodeIndex
@@ -629,13 +630,16 @@ where
                                 .collect::<Result<Vec<_>, _>>()?;
 
                             let req = req.map_args(|_| res); // Replace args with fan-in input
-                            let response = Self::handle_fan_in(&mut graph, req).await?;
+                            let response = Self::handle_fan_in(&graph, req).await?;
                             (response, context)
                         } else {
+                            let missing = dependencies
+                                .iter()
+                                .find(|id| !is_done(&results, id))
+                                .map(|id| format!("{id:?}"))
+                                .unwrap_or_default();
                             return Err(GraphFlowError::Service(
-                                GraphServiceError::DependencyTaskFailed(
-                                    "An adjacent node failed. Terminating".into(),
-                                ),
+                                GraphServiceError::MissingTaskIdResult(missing),
                             ));
                         }
                     }
@@ -651,7 +655,7 @@ where
                     context.current_node = start_nodes[0];
                     start_execution::<_, Id>(&graph, &mut context);
                     req.inject_metadata(&context)?;
-                    let response = Self::handle_task(&mut graph, req).await?;
+                    let response = Self::handle_task(&graph, req).await?;
                     #[cfg(feature = "tracing")]
                     tracing::debug!(node = ?context.current_node, "Execution complete at node");
                     (response, context)

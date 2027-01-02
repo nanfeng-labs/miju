@@ -27,8 +27,9 @@ use crate::task_id_metadata::{StoredTaskId, is_tagged};
 /// [`Self::new`] starts at node zero with `is_initial = true`; derived `Default`
 /// instead uses `is_initial = false`. Neither locates an actual entry node.
 ///
-/// Extracting metadata requires the current node and position. Missing or invalid
-/// `is_initial` values become `true`. Injection writes ID fields as tagged JSON
+/// Extracting metadata requires the current node and position. A missing
+/// `is_initial` key defaults to `true`; a malformed value returns
+/// [`GraphFlowContextError::ParseIsInitial`]. Injection writes ID fields as tagged JSON
 /// with `miju_workflow.graph.task_id_encoding = 1`, preserving ID variants and
 /// delimiters. Without that marker, extraction reads legacy comma-separated
 /// `node=task_id` pairs and displayed root IDs; legacy variants and commas remain
@@ -164,6 +165,10 @@ pub enum GraphFlowContextError {
     #[error("could not parse task id: {0}")]
     ParseTaskId(BoxDynError),
 
+    /// Could not parse `is_initial`
+    #[error("could not parse {DAG_FLOW_IS_INITIAL_KEY}")]
+    ParseIsInitial(#[from] std::str::ParseBoolError),
+
     /// Duplicate entry
     #[error("Duplicate entry: {0}")]
     DuplicateEntry(#[from] MetadataError),
@@ -244,8 +249,7 @@ impl Metadata for GraphFlowContext {
         let is_initial = map
             .get(DAG_FLOW_IS_INITIAL_KEY)
             .map(|v| v.parse::<bool>())
-            .transpose()
-            .unwrap_or(None)
+            .transpose()?
             .unwrap_or(true);
 
         let root_task_id = map

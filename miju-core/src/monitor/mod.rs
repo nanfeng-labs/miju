@@ -250,8 +250,8 @@ impl Future for MonitoredWorker {
                 this.fut.set(Some(Contained::new(fut.into())));
             }
 
-            // Worker is running but shutdown has been called
-            if worker.is_running() && worker.is_shutting_down() {
+            // Worker is active (running or paused) but shutdown has been called
+            if (worker.is_running() || worker.is_paused()) && worker.is_shutting_down() {
                 info!(name = ?_name, "worker shutting down, stopping");
                 if let Err(err) = worker.stop() {
                     error!(name = ?_name, ?err, "failed to stop worker");
@@ -297,6 +297,23 @@ impl Future for MonitoredWorker {
                 Ok(Poll::Ready(Err(error))) | Err(error) => {
                     warn!(name = ?_name, ?error, "worker future ended with error");
                     drop(this.fut.as_mut().get_mut().take());
+
+                    if worker
+                        .shutdown
+                        .as_ref()
+                        .is_some_and(|s| s.is_shutting_down())
+                    {
+                        info!(name = ?_name, "worker shutting down, skipping restart");
+                        if !worker.is_stopped() && !worker.is_terminated() {
+                            if let Err(_stop_err) = worker.stop() {
+                                error!(name = ?_name, stop_err = ?_stop_err, "failed to stop worker");
+                            }
+                        }
+                        return Poll::Ready(Err(MonitoredWorkerError {
+                            ctx: worker.clone(),
+                            error,
+                        }));
+                    }
 
                     let should_restart = match this.should_restart.read() {
                         Ok(guard) => guard,

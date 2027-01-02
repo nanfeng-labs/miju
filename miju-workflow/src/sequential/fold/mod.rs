@@ -223,39 +223,48 @@ where
     }
 
     fn call(&mut self, task: Task<B::Compact>) -> Self::Future {
-        let state = FoldState::extract(task.metadata()).unwrap_or(FoldState::Init);
+        let state = match FoldState::extract(task.metadata()) {
+            Ok(state) => state,
+            Err(FoldStateError::MissingKey) => FoldState::Init,
+            Err(err) => {
+                let unready = self.fold.clone();
+                drop(std::mem::replace(&mut self.fold, unready));
+                return async move { Err(miju_core::error::AbortError::new(err).into()) }.boxed();
+            }
+        };
         let mut ctx = task.data().get::<StepContext<B>>().cloned().unwrap();
         let codec = ctx.backend.codec().clone();
         let mut fold = self.fold.clone();
-        if state == FoldState::Collection {
-            std::mem::swap(&mut self.fold, &mut fold);
-        }
+        std::mem::swap(&mut self.fold, &mut fold);
 
         match state {
-            FoldState::Init => async move {
-                let task_id = B::Id::generate();
-                let steps: Task<I> = task.try_map_args(|arg| B::Codec::decode(&codec, &arg))?;
-                let steps = steps.args.into_iter().collect::<Vec<_>>();
-                let steps = (Init::default(), steps);
-                let task = TaskBuilder::new(B::Codec::encode(&codec, &steps)?)
-                    .metadata(&WorkflowContext {
-                        step_index: ctx.current_step,
-                    })
-                    .task_id(task_id.clone())
-                    .metadata(&FoldState::Collection)
-                    .build();
-                let (initial, items) = steps;
-                drop(items);
-                ctx.backend
-                    .send(task)
-                    .await
-                    .map_err(TaskSinkError::PushError)?;
-                Ok(GoTo::Next(StepResponse {
-                    result: to_value(initial)?,
-                    next_task_id: Some(task_id),
-                }))
+            FoldState::Init => {
+                drop(fold);
+                async move {
+                    let task_id = B::Id::generate();
+                    let steps: Task<I> = task.try_map_args(|arg| B::Codec::decode(&codec, &arg))?;
+                    let steps = steps.args.into_iter().collect::<Vec<_>>();
+                    let steps = (Init::default(), steps);
+                    let task = TaskBuilder::new(B::Codec::encode(&codec, &steps)?)
+                        .metadata(&WorkflowContext {
+                            step_index: ctx.current_step,
+                        })
+                        .task_id(task_id.clone())
+                        .metadata(&FoldState::Collection)
+                        .build();
+                    let (initial, items) = steps;
+                    drop(items);
+                    ctx.backend
+                        .send(task)
+                        .await
+                        .map_err(TaskSinkError::PushError)?;
+                    Ok(GoTo::Next(StepResponse {
+                        result: to_value(initial)?,
+                        next_task_id: Some(task_id),
+                    }))
+                }
+                .boxed()
             }
-            .boxed(),
             FoldState::Collection => async move {
                 let args: (Init, Vec<Input>) = B::Codec::decode(&codec, &task.args)?;
                 let (acc, items) = args;
@@ -322,9 +331,9 @@ where
 
 /// Metadata selecting initialization or accumulator processing.
 ///
-/// The key is `miju_workflow.fold.state`. Extraction reports a missing key as an
-/// error; any stored value other than `Collection` becomes [`Self::Init`]. The
-/// service also treats missing metadata as initialization.
+/// The key is `miju_workflow.fold.state`. Extraction reports a missing key or
+/// any value other than `Init` or `Collection` as an error. The service treats
+/// missing metadata as initialization and rejects malformed values.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FoldState {
@@ -344,6 +353,10 @@ pub enum FoldStateError {
     #[error("the data for key {FOLD_STATE_KEY} is missing")]
     MissingKey,
 
+    /// The fold state value is invalid
+    #[error("invalid value for key {FOLD_STATE_KEY}: {0}")]
+    InvalidState(String),
+
     /// Duplicate entry
     #[error("Duplicate entry: {0}")]
     DuplicateEntry(#[from] MetadataError),
@@ -356,8 +369,9 @@ impl Metadata for FoldState {
         let value = map.get(FOLD_STATE_KEY).ok_or(FoldStateError::MissingKey)?;
 
         match value {
+            "Init" => Ok(Self::Init),
             "Collection" => Ok(Self::Collection),
-            _ => Ok(Self::Init),
+            other => Err(FoldStateError::InvalidState(other.to_owned())),
         }
     }
 
