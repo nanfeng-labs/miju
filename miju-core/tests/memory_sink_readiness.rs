@@ -342,7 +342,10 @@ fn permitted_start_send_waits_for_concurrent_sibling_poll_sink() {
     // A sibling clone enters `poll_close` (which bypasses the readiness permit) and holds
     // `inner` while `producer` calls `start_send`.
     let closer = std::thread::spawn(move || {
-        assert!(peer.poll_close_unpin(&mut Context::from_waker(noop_waker_ref())).is_pending());
+        assert!(
+            peer.poll_close_unpin(&mut Context::from_waker(noop_waker_ref()))
+                .is_pending()
+        );
     });
 
     entered.wait();

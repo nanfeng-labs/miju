@@ -696,19 +696,21 @@ impl Room {
         };
         self.gave_way = gave_way;
         self.note_flush(turns, result.is_ok());
-        Poll::Ready(if user.is_due() || turns.has_failed(user) && result.is_ok() {
-            turns.finish(user, result)
-        } else if result.is_err() && user.sends_batches() {
-            // The sink has kept tasks whose sender knows the error. It may get room later.
-            self.be_patient();
-            Ok(())
-        } else {
-            // The pipe cannot go on without room, so it gets each error.
-            if result.is_err() {
-                turns.relay.leave_line(user);
-            }
-            result
-        })
+        Poll::Ready(
+            if user.is_due() || turns.has_failed(user) && result.is_ok() {
+                turns.finish(user, result)
+            } else if result.is_err() && user.sends_batches() {
+                // The sink has kept tasks whose sender knows the error. It may get room later.
+                self.be_patient();
+                Ok(())
+            } else {
+                // The pipe cannot go on without room, so it gets each error.
+                if result.is_err() {
+                    turns.relay.leave_line(user);
+                }
+                result
+            },
+        )
     }
 
     /// Notes whether the sink has room.
@@ -975,6 +977,7 @@ where
             let source_waker = SourceWaker::of(source_waker, cx);
             let has_none = !source_waker.may_have_task.load(Ordering::Acquire)
                 && idle_since.is_none_or(|since| since.elapsed() < LONGEST_WAIT_OF_WORKER);
+            let backend_woken = turns.wakers.take_backend_woken();
             // The source may have a task, but the pipe takes none for now.
             let is_unwritten = || unwritten.load(Ordering::Relaxed) >= *max_waiting;
             let mut is_at_limit = || {
@@ -982,8 +985,10 @@ where
                 full || is_unwritten()
             };
             let at_limit = !*source_done && is_at_limit();
-            let sends_none =
-                *source_done || at_limit || has_none && turns.relay.others_in_line(piped);
+            let yields_to_others = has_none && turns.relay.others_in_line(piped);
+            let yields_to_backend =
+                has_none && backend_woken && !*source_done && !at_limit && !yields_to_others;
+            let sends_none = *source_done || at_limit || yields_to_others || yields_to_backend;
             if sends_none {
                 turns.relay.leave_line(piped);
                 idle_since.get_or_insert_with(Instant::now);
@@ -1001,6 +1006,9 @@ where
                 result
             };
             ready!(turns.poll_turn(piped, purpose, turn_flush, into_cx))?;
+            if yields_to_backend && !piped.is_due() && !room.full {
+                return Poll::Ready(Ok(()));
+            }
 
             let from_waker = waker_ref(&source_waker);
             let mut moves = 0;
@@ -1089,7 +1097,7 @@ where
             let (flushed, gave_way) = flush_for_room(|| flush(into, into_cx));
             let result = ready!(flushed);
             room.gave_way = gave_way;
-            if sends_none {
+            if *source_done || at_limit || yields_to_others {
                 if !at_limit {
                     // Whoever still waits asks again now. At the limit, the pipe may have
                     // tasks again after this flush, and lets the others go first.

@@ -410,11 +410,14 @@ impl ArcWake for WakeRelay {
 pub(super) struct NotingWaker {
     relay: Arc<WakeRelay>,
     was_woken: AtomicBool,
+    /// Separate latch so `Pipe` can detect backend wake-ups without disturbing `PausePolls`.
+    backend_woken: AtomicBool,
 }
 
 impl ArcWake for NotingWaker {
     fn wake_by_ref(arc_self: &Arc<Self>) {
         arc_self.was_woken.store(true, Ordering::Release);
+        arc_self.backend_woken.store(true, Ordering::Release);
         ArcWake::wake_by_ref(&arc_self.relay);
     }
 }
@@ -431,6 +434,13 @@ pub(super) struct Wakers {
     pub(super) backend: Arc<NotingWaker>,
 }
 
+impl Wakers {
+    /// Returns whether the backend waker has fired since the last check.
+    pub(super) fn take_backend_woken(&self) -> bool {
+        self.backend.backend_woken.swap(false, Ordering::AcqRel)
+    }
+}
+
 impl Default for Wakers {
     fn default() -> Self {
         let relay = Arc::default();
@@ -438,6 +448,7 @@ impl Default for Wakers {
             Arc::new(NotingWaker {
                 relay: Arc::clone(&relay),
                 was_woken: AtomicBool::new(false),
+                backend_woken: AtomicBool::new(false),
             })
         };
         Self {
@@ -1067,11 +1078,7 @@ impl State {
 
     /// Records the result of a flush that covered everything in the sink. An
     /// error is left for a handle that has not collected its last one.
-    fn settle(
-        &mut self,
-        handle: usize,
-        result: Result<(), (BoxDynError, Earlier, Option<u64>)>,
-    ) {
+    fn settle(&mut self, handle: usize, result: Result<(), (BoxDynError, Earlier, Option<u64>)>) {
         let settled = self.settled.entry(handle).or_insert(Ok(()));
         if settled.is_ok() {
             *settled = result;
@@ -1559,7 +1566,10 @@ impl Turns {
             if purpose != Purpose::Close {
                 state.collect(handle)?;
             }
-            if handle.failed.is_some_and(|epoch| epoch != state.flush_epoch) {
+            if handle
+                .failed
+                .is_some_and(|epoch| epoch != state.flush_epoch)
+            {
                 handle.failed = None;
             }
             // It retries a flush, or has nothing to flush.
@@ -1642,7 +1652,10 @@ impl Turns {
                     let lost = state.flushed(result.is_err());
                     let epoch = state.flush_epoch;
                     if !dropped {
-                        state.settle(id, result.map_err(|error| (error.into(), lost, Some(epoch))));
+                        state.settle(
+                            id,
+                            result.map_err(|error| (error.into(), lost, Some(epoch))),
+                        );
                     }
                     self.release();
                 }

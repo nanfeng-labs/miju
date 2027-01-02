@@ -319,9 +319,11 @@ async fn a_finished_closure_handler_keeps_its_result() {
     let finishes_1 = dropped_1.clone();
     let events_1 = WorkerBuilder::new("closure-1")
         .backend(futures_util::stream::iter((0..TASKS as u32).map(Ok::<_, std::io::Error>)).boxed())
-        .build(move |_: u32, _ctx: miju_core::worker::context::WorkerContext| {
-            Finishes(Some(()), PanicsOnDrop(finishes_1.clone()))
-        })
+        .build(
+            move |_: u32, _ctx: miju_core::worker::context::WorkerContext| {
+                Finishes(Some(()), PanicsOnDrop(finishes_1.clone()))
+            },
+        )
         .stream()
         .collect::<Vec<_>>();
     let events_1 = AssertUnwindSafe(events_1).catch_unwind().await;

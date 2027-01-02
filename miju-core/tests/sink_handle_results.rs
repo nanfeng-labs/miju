@@ -2050,6 +2050,101 @@ async fn an_idle_pipe_rests_when_readiness_takes_two_polls() {
     }
 }
 
+/// Nested pipes whose sources are idle must also rest when the destination takes two
+/// polls to become ready, and must still deliver tasks sent later on either source.
+#[tokio::test]
+async fn an_idle_nested_pipe_rests_when_readiness_takes_two_polls() {
+    async fn check<B: Backend<Error: Debug>>(
+        store: Store,
+        mut pipe: B,
+        tx1: futures_channel::mpsc::UnboundedSender<Result<u32, Infallible>>,
+        tx2: futures_channel::mpsc::UnboundedSender<Result<u32, Infallible>>,
+        label: &str,
+    ) {
+        let notify = Arc::new(Notify::default());
+        let waker = futures_util::task::waker(notify.clone());
+        let worker = WorkerContext::new("worker");
+        let mut polls = 0usize;
+
+        // Idle period: must rest instead of spinning on the two-step readiness sink.
+        let idle = async {
+            loop {
+                polls += 1;
+                assert!(polls < 20, "{label} spun for {polls} polls while idle");
+                let _ = Backend::poll_ready(&mut pipe, &mut Context::from_waker(&waker), &worker);
+                let _ = pipe.poll_next(&mut Context::from_waker(&waker), &worker);
+                notify.0.notified().await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(150), idle).await;
+        assert!(polls < 20, "{label} spun for {polls} polls while idle");
+
+        // Tasks arriving later on either source must still be moved and flushed promptly.
+        async fn wait_for<B: Backend<Error: Debug>>(
+            pipe: &mut B,
+            store: &Store,
+            notify: &Notify,
+            waker: &Waker,
+            worker: &WorkerContext,
+            expected: &[u32],
+            label: &str,
+        ) {
+            let mut extra_polls = 0usize;
+            loop {
+                extra_polls += 1;
+                assert!(
+                    extra_polls < 50,
+                    "{label} spun for {extra_polls} polls waiting for {expected:?}"
+                );
+                let _ = Backend::poll_ready(pipe, &mut Context::from_waker(waker), worker);
+                let _ = pipe.poll_next(&mut Context::from_waker(waker), worker);
+                if store.stored() == expected {
+                    break;
+                }
+                notify.0.notified().await;
+            }
+        }
+
+        tx2.unbounded_send(Ok(202)).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for(&mut pipe, &store, &notify, &waker, &worker, &[202], label),
+        )
+        .await
+        .expect("S2 task was not delivered promptly");
+
+        tx1.unbounded_send(Ok(101)).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for(
+                &mut pipe,
+                &store,
+                &notify,
+                &waker,
+                &worker,
+                &[202, 101],
+                label,
+            ),
+        )
+        .await
+        .expect("S1 task was not delivered promptly");
+    }
+
+    for shared_outer in [false, true] {
+        let store = Store::default();
+        store.set(|state| state.two_steps = true);
+        let (tx1, rx1) = futures_channel::mpsc::unbounded::<Result<u32, Infallible>>();
+        let (tx2, rx2) = futures_channel::mpsc::unbounded::<Result<u32, Infallible>>();
+        let inner = rx2.pipe_to(backend!(store.clone()));
+        let outer = rx1.pipe_to(inner);
+        if shared_outer {
+            check(store, outer.shared(), tx1, tx2, "shared nested pipe").await;
+        } else {
+            check(store, outer, tx1, tx2, "nested pipe").await;
+        }
+    }
+}
+
 /// The destination accepts one task between two flushes.
 #[tokio::test]
 async fn a_pipe_and_a_producer_flush_a_destination_whenever_it_gets_full() {
