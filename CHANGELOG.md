@@ -4,6 +4,8 @@
 
 ## [0.4.1](https://github.com/nanfeng-labs/miju/releases/tag/v0.4.1)
 
+- bump: to v0.4.1 ([#222](https://github.com/nanfeng-labs/miju/pull/222))
+
 ### Fixes
 
 - **Shared backends and memory sinks:** wait for sibling `poll_sink` locks on permitted `MemorySink` `start_send` instead of dropping tasks with a busy error; preserve stored and in-doubt idempotency keys on readiness and flush errors; expire failed-flush ownership once a later flush succeeds; reset thread-local error context before flush and close and guard `PollHolderGuard` thread ID cleanup; prevent producer starvation on multi-step readiness sinks under contention without clobbering concurrent backend or timer wakeups; keep nested `Shared` double-flush failures from mixing batches; report flush and close failures of tasks buffered before wrapping in `Shared` or `MemorySink`. ([#220](https://github.com/nanfeng-labs/miju/pull/220)) ([#221](https://github.com/nanfeng-labs/miju/pull/221))
