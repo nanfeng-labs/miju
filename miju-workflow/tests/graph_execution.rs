@@ -1235,3 +1235,110 @@ async fn duplicate_names_resolve_to_latest_node_empty_graph_fans_out_and_cycles_
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn mid_graph_start_rejects_nested_join_depending_on_uncompletable_join() {
+    let graph = GraphFlow::new("nested-mid-start");
+    let ran = Arc::new(AtomicUsize::new(0));
+    let entry = graph.add_task(|value: u32| async move { value });
+    let outside = graph
+        .add_task(|value: u32| async move { value + 1 })
+        .depends_on(&entry);
+    let start = graph
+        .add_task(|value: u32| async move { value + 2 })
+        .depends_on(&entry);
+    let ran_outer = Arc::clone(&ran);
+    let j_outer = graph
+        .add_task(move |(a, b): (u32, u32)| {
+            let ran = Arc::clone(&ran_outer);
+            async move {
+                ran.fetch_add(1, Ordering::SeqCst);
+                a + b
+            }
+        })
+        .depends_on((&outside, &start));
+    let branch = graph
+        .add_task(|value: u32| async move { value + 3 })
+        .depends_on(&start);
+    let ran_inner = Arc::clone(&ran);
+    let j_inner = graph
+        .add_task(move |(a, b): (u32, u32)| {
+            let ran = Arc::clone(&ran_inner);
+            async move {
+                ran.fetch_add(1, Ordering::SeqCst);
+                a + b
+            }
+        })
+        .depends_on((&branch, &j_outer));
+
+    let mut backend = InMemoryWorkflow::<u32>::create();
+    let store = backend
+        .middleware(&mut WorkerContext::new("results"))
+        .store();
+    let mut queue = backend.clone();
+    let service = graph.into_service(backend).service;
+
+    // Start directly at `start` (same context produced by push_node).
+    let mut context = GraphFlowContext::new(Some(TaskId::from_string("root")));
+    context.current_node = start.id();
+    let response = service
+        .clone()
+        .oneshot(request(b"1", &context))
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, GraphNodeResponse::FanOut { ref response, .. } if *response == json!(3)),
+        "unexpected response: {response:?}"
+    );
+
+    // `start` enqueues `j_outer` check and `branch`.
+    let initial = [next_task(&mut queue).await, next_task(&mut queue).await];
+    let mut checks = Vec::new();
+    for task in initial {
+        let ctx = GraphFlowContext::extract(task.metadata()).unwrap();
+        if ctx.current_node == j_outer.id() {
+            checks.push(task);
+        } else {
+            assert_eq!(ctx.current_node, branch.id());
+            let branch_id = task.task_id().unwrap().clone();
+            let branch_res = service.clone().oneshot(task).await.unwrap();
+            assert_eq!(
+                branch_res,
+                GraphNodeResponse::EnqueuedNext { result: json!(6) }
+            );
+            store.insert(
+                branch_id.clone(),
+                TaskResult {
+                    task_id: branch_id,
+                    attempt: 1,
+                    status: Status::Done,
+                    result: Ok(serde_json::to_value(&branch_res).unwrap()),
+                },
+            );
+            checks.push(next_task(&mut queue).await);
+        }
+    }
+    assert_empty(&mut queue);
+    assert_eq!(checks.len(), 2);
+
+    // Neither `j_outer` nor `j_inner` can complete because `outside` never runs;
+    // both checks must fail with MissingIncomingTaskId instead of waiting.
+    for task in checks {
+        let ctx = GraphFlowContext::extract(task.metadata()).unwrap();
+        assert!(ctx.current_node == j_outer.id() || ctx.current_node == j_inner.id());
+        let err = tokio::time::timeout(DEADLINE, service.clone().oneshot(task))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                err,
+                Err(GraphFlowError::Service(
+                    GraphServiceError::MissingIncomingTaskId
+                ))
+            ),
+            "node {:?} expected MissingIncomingTaskId, got {err:?}",
+            ctx.current_node
+        );
+    }
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+}
