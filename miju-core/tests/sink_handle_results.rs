@@ -4855,3 +4855,141 @@ async fn collected_stale_failure<H: Handle>(store: Store, mut a: H) {
     soon(b.flush()).await.unwrap();
     assert_eq!(store.stored(), [2, 3]);
 }
+
+#[tokio::test]
+async fn three_shared_producers_all_advance_on_two_step_readiness() {
+    async fn run<H: Handle>(store: Store, mut p1: H) {
+        let mut p2 = p1.clone();
+        let mut p3 = p1.clone();
+
+        // Put all three handles in waiting.line in order: p1 (1), p2 (2), p3 (3).
+        store.set(|state| state.full = true);
+        assert!(p1.poll_ready_unpin(&mut noop()).is_pending());
+        assert!(p2.poll_ready_unpin(&mut noop()).is_pending());
+        assert!(p3.poll_ready_unpin(&mut noop()).is_pending());
+
+        // Switch to 2-step readiness where flushing resets preparation and takes 1ms.
+        store.set(|state| {
+            state.full = false;
+            state.two_steps = true;
+            state.undoes_steps = true;
+            state.delay = Some(Duration::from_millis(1));
+        });
+
+        let done = Arc::new(AtomicBool::new(false));
+        let start = |mut p: H, base: u32, done: Arc<AtomicBool>| {
+            tokio::spawn(async move {
+                let mut i = 0u32;
+                while !done.load(Ordering::Acquire) {
+                    p.send(Task::new(base + i)).await.unwrap();
+                    i = i.wrapping_add(1);
+                }
+            })
+        };
+
+        let t2 = start(p2, 2000, Arc::clone(&done));
+        let t3 = start(p3, 3000, Arc::clone(&done));
+
+        let res = tokio::time::timeout(Duration::from_secs(2), async {
+            for i in 0..5u32 {
+                p1.send(Task::new(1000 + i)).await.unwrap();
+            }
+        })
+        .await;
+
+        done.store(true, Ordering::Release);
+        let _ = t2.await;
+        let _ = t3.await;
+
+        res.expect("producer 1 starved behind other producers on 2-step readiness");
+    }
+
+    let store = Store::default();
+    run(store.clone(), backend!(store).shared()).await;
+    let store = Store::default();
+    run(store.clone(), memory_sink(store)).await;
+    let store = Store::default();
+    run(store.clone(), shared_pipe!(no_source(), store)).await;
+}
+
+#[tokio::test]
+async fn nested_shared_double_flush_failure_does_not_mix_batches() {
+    // Variant A: second failure clears after one poll_ready error; o2 must not mix with [1, 2].
+    let store = Store::default();
+    let lower = backend!(store.clone()).shared();
+    let mut holder = lower.clone();
+    let outer = lower.clone().shared();
+    let mut o1 = outer.clone();
+    let mut o2 = outer.clone();
+
+    store.set(|state| state.shut = true);
+    let mut hold = holder.send(Task::new(10));
+    assert!(poll_once(&mut hold).is_pending());
+
+    o1.feed(Task::new(1)).await.unwrap();
+    o1.feed(Task::new(2)).await.unwrap();
+    store.set(|state| state.shut = false);
+    soon(hold).await.unwrap();
+
+    store.set(|state| state.not_ready = true);
+    assert!(soon(o1.flush()).await.is_err());
+
+    store.set(|state| {
+        state.not_ready = true;
+        state.bad = Some(1);
+    });
+    soon(o2.send(Task::new(3)))
+        .await
+        .expect("o2 must not fail with or mix into o1's leftover batch");
+    assert_eq!(store.stored(), [10, 3]);
+    assert_eq!(store.0.lock().unwrap().lost, vec![vec![1, 2]]);
+
+    // Variant B: repeated failure without bad task must still flush [1, 2] and [3] separately.
+    let store = Store::default();
+    let lower = backend!(store.clone()).shared();
+    let mut holder = lower.clone();
+    let outer = lower.clone().shared();
+    let mut o1 = outer.clone();
+    let mut o2 = outer.clone();
+
+    store.set(|state| state.shut = true);
+    let mut hold = holder.send(Task::new(10));
+    assert!(poll_once(&mut hold).is_pending());
+
+    o1.feed(Task::new(1)).await.unwrap();
+    o1.feed(Task::new(2)).await.unwrap();
+    store.set(|state| state.shut = false);
+    soon(hold).await.unwrap();
+
+    store.set(|state| state.not_ready = true);
+    assert!(soon(o1.flush()).await.is_err());
+
+    store.set(|state| state.not_ready = true);
+    soon(o2.send(Task::new(3))).await.unwrap();
+    assert_eq!(store.stored(), [10, 1, 2, 3]);
+    assert_eq!(store.0.lock().unwrap().writes, 3);
+}
+
+#[tokio::test]
+async fn shared_and_memory_sink_report_failure_of_tasks_held_before() {
+    for closes in [false, true] {
+        let store = Store::default();
+        store.set(|state| state.bad = Some(13));
+        let mut destination = backend!(store.clone());
+        destination.feed(Task::new(13)).await.unwrap();
+        let mut shared = destination.shared();
+        let res = if closes {
+            soon(shared.close()).await
+        } else {
+            soon(shared.flush()).await
+        };
+        assert!(res.is_err(), "shared closes={closes} swallowed error");
+    }
+
+    let store = Store::default();
+    store.set(|state| state.bad = Some(13));
+    let mut raw = store.clone();
+    raw.feed(Task::new(13)).await.unwrap();
+    let mut mem = memory_sink(store);
+    assert!(soon(mem.flush()).await.is_err(), "memory sink swallowed error");
+}
